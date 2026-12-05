@@ -1,6 +1,7 @@
 import { CONFIG, RULES } from './config.js';
 import { makeFirebaseStore, makeLocalStore } from './store.js';
 import { createMap, DEFAULT } from './map.js';
+import { loadGrid, forecast, suggestR0 } from './forecast.js';
 
 // ---------- 小道具 ----------
 const $ = (s, r = document) => r.querySelector(s);
@@ -392,9 +393,43 @@ function viewNew() {
       <label class="f">最初の○（開始の何分後）<input id="first" type="number" min="0" value="5"></label>
       <label class="f">最初の○の半径（m）<input id="r0" type="number" min="50" value="600"></label>
       <label class="f">確保の範囲（m）<input id="cap" type="number" min="${RULES.minCaptureM}" value="10"></label>
+      <label class="f">来そうなハンターの人数<input id="nh" type="number" min="1" value="20"></label>
     </div>
     <p class="muted small">○は時間がたつほど小さく、出る間隔も短くなります。ヒントは開催中にターゲット画面から出せます。</p>
+    <div class="card fc" id="fc"><h3>大まかな予想</h3><p class="muted small">計算しています…</p></div>
     <button class="btn red wide" id="mk">開催する</button></div>`;
+  const readForm = () => {
+    const start = new Date($('#start').value).getTime() || store.now() + 10 * 60000;
+    const durMin = Math.max(3, Number($('#dur').value) || 60);
+    const firstMin = Math.max(0, Math.min(durMin - 1, Number($('#first').value) || 0));
+    const r0 = Math.max(50, Number($('#r0').value) || 600);
+    const captureR = Math.max(RULES.minCaptureM, Number($('#cap').value) || 10);
+    const N = Math.max(1, Number($('#nh').value) || 20);
+    return { start, durMin, firstMin, r0, captureR, N };
+  };
+  const drawFc = () => {
+    const s = readForm();
+    const f = forecast({ N: s.N, rounds: makeRounds(s.start, s.durMin, s.firstMin, s.r0), start: s.start, end: s.start + s.durMin * 60000, captureR: s.captureR, frags: RULES.kakeraNeed });
+    const box = $('#fc');
+    if (!box) return;
+    if (!f) { box.innerHTML = '<h3>大まかな予想</h3><p class="muted small">予想のデータを読み込めませんでした。</p>'; return; }
+    const pc = Math.round(f.pCap * 100);
+    const verdict = f.pCap < 0.35 ? ['ターゲット有利', '逃げ切られやすい設定です'] : f.pCap > 0.65 ? ['ハンター有利', 'すぐ見つかりやすい設定です'] : ['ちょうどいい勝負', '五分五分に近い設定です'];
+    const mm = (x) => (x == null ? '-' : `${Math.max(1, Math.round(x))}分`);
+    const pts = Math.round(f.scansPer) * RULES.scanCost;
+    const sug = suggestR0({ N: s.N, start: s.start, durMin: s.durMin, firstMin: s.firstMin, captureR: s.captureR, frags: RULES.kakeraNeed, makeRounds });
+    box.innerHTML = `<h3>大まかな予想 <span class="vchip">${verdict[0]}</span></h3>
+      <div class="fcbar"><span style="width:${pc}%"></span></div>
+      <div class="fcnums"><div><b>${pc}%</b><span class="muted small">確保される</span></div><div><b>${100 - pc}%</b><span class="muted small">逃げ切る</span></div></div>
+      <p class="small">${verdict[1]}。${f.median != null ? `見つかるなら、だいたい<b>開始${mm(f.median)}後</b>（早ければ${mm(f.early)}、遅ければ${mm(f.late)}）。` : ''}</p>
+      <p class="small">ハンター1人あたりのスキャンは約${Math.max(1, Math.round(f.scansPer))}回（${pts}pt）。${pts > RULES.startPoints ? `<span class="warn-t">参加時の${RULES.startPoints}ptでは足りなくなる人が出そうです。</span>` : ''}</p>
+      ${sug && Math.abs(sug - s.r0) / s.r0 > 0.15 ? `<p class="small">五分五分に近いのは、最初の○の半径が<b>約${sug}m</b>のとき。<button class="link" id="usr">この半径にする</button></p>` : ''}
+      <p class="muted small">以前のシミュレーション（数百〜1万人・5時間のゲーム）を、人数と○の広さの比率で置き換えた目安です。少人数・短時間ほどずれやすいので、テストの結果で確かめましょう。</p>`;
+    const u = $('#usr');
+    if (u) u.onclick = () => { $('#r0').value = sug; drawFc(); };
+  };
+  ['start', 'dur', 'first', 'r0', 'cap', 'nh'].forEach((k) => $('#' + k).addEventListener('input', drawFc));
+  loadGrid().then(drawFc);
   $('#mk').onclick = async () => {
     const title = $('#title').value.trim() || 'どこかにいます';
     const start = new Date($('#start').value).getTime();
