@@ -1,12 +1,12 @@
 // HUMAN HUNT プロトタイプ設定
-// Firebase のプロジェクトを作ったら、下の firebase に「ウェブアプリの構成」を貼り付けてください。
-// 空のままなら、端末の中だけで動く「デモモード」になります。
 export const CONFIG = {
   firebase: {
-    // apiKey: "...",
-    // authDomain: "...",
-    // projectId: "...",
-    // appId: "...",
+    apiKey: "AIzaSyBAdPdH2hvYn4Um2p41O9m0H-P57yyW494",
+    authDomain: "humanhunt-a0fa5.firebaseapp.com",
+    projectId: "humanhunt-a0fa5",
+    storageBucket: "humanhunt-a0fa5.firebasestorage.app",
+    messagingSenderId: "779405658865",
+    appId: "1:779405658865:web:d0b9d82a4dfdfe47373750",
   },
 };
 
