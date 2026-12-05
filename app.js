@@ -49,6 +49,20 @@ function toast(msg, kind = '') {
   setTimeout(() => t.classList.add('out'), 2600);
   setTimeout(() => t.remove(), 3200);
 }
+// 懸賞：数字（円）で持つ。昔の手配書の「1万円」のような書き方も読めるようにする
+function yenOf(e) {
+  if (!e) return 0;
+  if (typeof e.bountyYen === 'number') return e.bountyYen;
+  const s = String(e.bounty || '').replace(/[,，\s円]/g, '');
+  const m = s.match(/([\d.]+)(万|千)?/);
+  if (!m) return 0;
+  return Math.round(Number(m[1]) * (m[2] === '万' ? 10000 : m[2] === '千' ? 1000 : 1));
+}
+function yenText(v) {
+  if (!v) return '';
+  if (v >= 10000) return `${(Math.round(v / 1000) / 10).toString().replace(/\.0$/, '')}万円`;
+  return `${v.toLocaleString()}円`;
+}
 function phase(e, now) {
   if (!e) return 'none';
   if (e.status === 'cancelled') return 'cancelled';
@@ -338,7 +352,7 @@ function viewHome() {
         <div class="wname"><b>${esc(e.ownerName)}</b>${fbtn}</div>
         ${e.ownerHandle ? `<a class="muted small" href="#/u/${esc(e.ownerHandle)}">@${esc(e.ownerHandle)}</a>` : ''}
         <p class="wtitle">${esc(e.title)}</p>
-        ${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
+        ${yenOf(e) ? `<p class="bounty">懸賞 ${esc(yenText(yenOf(e)))}</p>` : ''}
         ${e.desc ? `<p class="small">${esc(e.desc)}</p>` : ''}
         <p class="muted small">${hm(e.start)}〜${clock(e.end)}・確保の範囲 ${e.captureR}m・<b class="cnt">参加 ${e.memberCount || 0}人</b></p>
         <div class="row">${btn}</div></div>`;
@@ -416,7 +430,7 @@ function viewNew() {
   app.innerHTML = `${topbar(true)}<div class="pad form">
     <h2>手配書をつくる</h2>
     <label class="f">ひとこと<input id="title" maxlength="40" placeholder="例：渋谷のどこかにいます"></label>
-    <label class="f">懸賞（テストでは表示だけ）<input id="bounty" maxlength="20" placeholder="例：1万円"></label>
+    <label class="f">懸賞（円・テストでは表示だけ。あとから上げられますが、下げられません）<input id="bounty" type="number" min="0" step="1000" inputmode="numeric" placeholder="例：10000"></label>
     <label class="f">手配書に書くこと（開始前に出る）<textarea id="desc" maxlength="120" placeholder="例：今日は黒い服。駅の近くにはいません"></textarea></label>
     <div class="grid2">
       <label class="f">開始<input id="start" type="datetime-local" value="${local}"></label>
@@ -469,9 +483,14 @@ function viewNew() {
     const r0 = Math.max(50, Number($('#r0').value) || 600);
     const cap = Math.max(RULES.minCaptureM, Number($('#cap').value) || 10);
     if (!start) return toast('開始時刻を入れてください');
+    const bountyYen = Math.max(0, Math.round(Number($('#bounty').value) || 0));
+    const nh = Math.max(1, Number($('#nh').value) || 20);
+    const rounds = makeRounds(start, dur, first, r0);
+    const f = forecast({ N: nh, rounds, start, end: start + dur * 60000, captureR: cap, frags: RULES.kakeraNeed });
     const ev = {
-      owner: store.uid, ownerName: me.name, ownerHandle: me.handle, title, bounty: $('#bounty').value.trim(), desc: $('#desc').value.trim(),
-      start, end: start + dur * 60000, captureR: cap, rounds: makeRounds(start, dur, first, r0),
+      owner: store.uid, ownerName: me.name, ownerHandle: me.handle, title, bountyYen, bounty: yenText(bountyYen), desc: $('#desc').value.trim(),
+      start, end: start + dur * 60000, captureR: cap, rounds, firstMin: first, r0,
+      plan: { hunters: nh, pCap: f ? Math.round(f.pCap * 100) : null, median: f && f.median != null ? Math.round(f.median) : null },
       status: 'scheduled', createdAt: store.now(),
     };
     $('#mk').disabled = true;
@@ -548,7 +567,7 @@ function viewGuest(id, e, box) {
   box.innerHTML = `<div class="pad"><div class="wanted big">
     <div class="wtop"><span class="w">WANTED</span></div>
     <div class="wname"><b>${esc(e.ownerName)}</b></div>
-    <p class="wtitle">${esc(e.title)}</p>${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
+    <p class="wtitle">${esc(e.title)}</p>${yenOf(e) ? `<p class="bounty">懸賞 ${esc(yenText(yenOf(e)))}</p>` : ''}
     ${e.desc ? `<p>${esc(e.desc)}</p>` : ''}<p class="muted small">${hm(e.start)}〜${clock(e.end)}</p>
     <p class="small"><b class="cnt" id="gc">参加 ${e.memberCount || 0}人</b></p>
     <div class="row"><button class="btn red" id="jn">参加する</button></div></div>${rulesBox(e)}</div>`;
@@ -581,8 +600,10 @@ function viewHunter(id, getE, box) {
     <div class="sbar" id="sb"></div>
     <div class="mapwrap"><div id="map" class="map"></div>
       <button class="scan" id="scan">SCAN</button>
-      <button class="loc" id="loc">◎</button></div>
+      <button class="toc" id="toc" title="○へ移動">○</button>
+      <button class="loc" id="loc" title="自分の位置へ">◎</button></div>
     <div class="panel">
+      <p class="bounty-l" id="hb2"></p>
       <div class="stats"><div><span class="muted small">ポイント</span><b id="pt">-</b></div><div><span class="muted small">かけら</span><b id="kk">-</b></div><div><span class="muted small">スキャン</span><b id="sc">-</b></div></div>
       ${store.mode === 'demo' ? '<p class="muted small">デモ：地図をタップすると自分がそこへ移動します</p>' : ''}
       <div class="card"><h3>ヒント</h3><div id="hints" class="muted small">まだありません</div></div>
@@ -646,6 +667,19 @@ function viewHunter(id, getE, box) {
     toast('スキャン中…');
   };
   $('#loc').onclick = () => { if (pos) { follow = true; map.center(pos.lat, pos.lng, true); } };
+  $('#toc').onclick = () => {
+    if (!map.has('c')) return toast('まだ○は出ていません');
+    follow = false;
+    map.fit(map.has('s') ? ['s', 'c'] : ['c']);
+  };
+  let lastYen = null;
+  addSub(store.watchDoc(`events/${id}`, (v) => {
+    if (!v) return;
+    const y = yenOf(v);
+    $('#hb2').textContent = y ? `懸賞 ${yenText(y)}` : '';
+    if (lastYen != null && y > lastYen) toast(`懸賞が${yenText(y)}に上がりました！`, 'gold');
+    lastYen = y;
+  }));
   const iv = setInterval(draw, 1000); addSub(() => clearInterval(iv));
   keepAwake();
 }
@@ -654,7 +688,7 @@ function viewHunter(id, getE, box) {
 function viewTarget(id, getE, box) {
   box.innerHTML = `<div class="live">
     <div class="sbar" id="sb"></div>
-    <div class="mapwrap"><div id="map" class="map"></div><button class="loc" id="loc">◎</button></div>
+    <div class="mapwrap"><div id="map" class="map"></div><button class="toc" id="toc" title="○へ移動">○</button><button class="loc" id="loc" title="自分の位置へ">◎</button></div>
     <div class="panel">
       <p class="warn small">${store.mode === 'demo' ? 'デモでは、○を出す・スキャンを判定する審判がこの端末の中で自動で動きます。' : 'この画面を開いたままにしてください。○を出す・スキャンを判定するのはこの端末です。'}</p>
       <div class="stats"><div><span class="muted small">ハンター</span><b id="hn">0</b></div><div><span class="muted small">スキャン（10分）</span><b id="s10">0</b></div><div><span class="muted small">確保の範囲</span><b>${getE().captureR}m</b></div></div>
@@ -663,9 +697,42 @@ function viewTarget(id, getE, box) {
         <div class="row"><input id="ht" maxlength="40" placeholder="例：赤いキャップ"><button class="btn red" id="hb">出す</button></div>
         <p class="muted small">一度出したヒントは変えられません。</p><div id="hints" class="small"></div></div>
       <div id="rules"></div>
+      <div class="card"><h3>あなたの設定</h3><div id="cfg" class="small"></div></div>
+      <div class="card"><h3>懸賞を上げる</h3><p class="small">今の懸賞：<b id="cb"></b>。懸賞は上げることはできますが、下げることはできません。上げるとハンター全員に知らせます。</p>
+        <div class="row"><input id="nb" type="number" min="0" step="1000" inputmode="numeric" placeholder="新しい金額（円）"><button class="btn red" id="ub">上げる</button></div>
+        <p class="err small" id="be"></p></div>
       <div class="card"><h3>中止する</h3><p class="small">天気や体調などで続けられないときは、手配書を中止できます。参加しているハンターにも「中止」と表示されます。</p>
         <div id="cx"><button class="btn ghost" id="cx1">この手配書を中止する</button></div></div>
     </div></div>`;
+  const drawCfg = () => {
+    const e = getE();
+    const rows = [
+      ['ひとこと', esc(e.title)],
+      ['懸賞', esc(yenText(yenOf(e)) || 'なし') + (e.bountyLog && e.bountyLog.length ? `（${e.bountyLog.length}回アップ）` : '')],
+      ['手配書の文', esc(e.desc || 'なし')],
+      ['時間', `${hm(e.start)}〜${clock(e.end)}（${Math.round((e.end - e.start) / 60000)}分）`],
+      ['確保の範囲', `${e.captureR}m`],
+      ['○', `全${e.rounds.length}回：` + e.rounds.map((r) => `${clock(r.t)} ${r.r}m`).join('、')],
+      ['予想（開催時）', e.plan ? `ハンター${e.plan.hunters}人で、確保${e.plan.pCap ?? '-'}%${e.plan.median != null ? `・見つかるなら開始${e.plan.median}分後ごろ` : ''}` : '—'],
+    ];
+    $('#cfg').innerHTML = `<table>${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('')}</table>`;
+    $('#cb').textContent = yenText(yenOf(e)) || 'なし';
+  };
+  addSub(store.watchDoc(`events/${id}`, () => setTimeout(drawCfg, 0)));
+  drawCfg();
+  $('#ub').onclick = async () => {
+    const e = getE(), cur = yenOf(e), nv = Math.round(Number($('#nb').value) || 0);
+    $('#be').textContent = '';
+    if (!nv) return ($('#be').textContent = '新しい金額を入れてください');
+    if (nv <= cur) return ($('#be').textContent = `今の懸賞（${yenText(cur) || '0円'}）より高い金額にしてください。懸賞は下げられません`);
+    $('#ub').disabled = true;
+    try {
+      await store.update(`events/${id}`, { bountyYen: nv, bounty: yenText(nv), bountyLog: [...(e.bountyLog || []), { from: cur, to: nv, t: store.now() }] });
+      $('#nb').value = '';
+      toast(`懸賞を${yenText(nv)}に上げました`);
+    } catch (err) { console.warn(err); $('#be').textContent = '上げられませんでした。もう一度試してください'; }
+    $('#ub').disabled = false;
+  };
   const askCancel = () => {
     $('#cx').innerHTML = `<p class="small warn-t">本当に中止しますか？ 元には戻せません。</p><div class="row"><button class="btn red" id="cx2">中止する</button><button class="btn ghost" id="cx3">やめる</button></div>`;
     $('#cx2').onclick = async () => { $('#cx2').disabled = true; await store.update(`events/${id}`, { status: 'cancelled', cancelledAt: store.now() }); toast('中止しました'); };
@@ -715,6 +782,7 @@ function viewTarget(id, getE, box) {
     toast('ヒントを出しました');
   };
   $('#loc').onclick = () => { if (pos) { follow = true; map.center(pos.lat, pos.lng, true); } };
+  $('#toc').onclick = () => { if (!map.has('c')) return toast('まだ○は出ていません'); follow = false; map.fit(['c']); };
   const iv = setInterval(draw, 1000); addSub(() => clearInterval(iv));
   keepAwake();
 }

@@ -131,3 +131,8 @@ a.me { text-decoration:underline; text-underline-offset:3px; }
 .grid2 { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
 .grid2 > * { min-width:0; }
 .f input[type=datetime-local] { min-width:0; font-size:15px; }
+
+.toc { position:absolute; left:12px; bottom:68px; z-index:900; width:44px; height:44px; border-radius:50%; border:2px solid var(--red); background:var(--bg2); color:var(--red); font-size:20px; font-weight:900; cursor:pointer; }
+.bounty-l { margin:0 0 8px; font-size:18px; font-weight:900; color:var(--red); }
+.bounty-l:empty { display:none; }
+#cfg th { white-space:nowrap; vertical-align:top; width:7em; }

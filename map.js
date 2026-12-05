@@ -27,7 +27,7 @@ export function createMap(el) {
     remove(k) { state.delete(k); impl.remove(k); },
     clear(p) { for (const k of [...state.keys()]) if (!p || k.startsWith(p)) state.delete(k); impl.clear(p); },
     has(k) { return state.has(k); },
-    fit() { fitted = true; impl.fit(); },
+    fit(keys) { fitted = true; impl.fit(keys); },
     center(a, b, z) { impl.center(a, b, z); },
     onTap(fn) { tapFn = fn; },
     onUserPan(fn) { panFn = fn; },
@@ -64,9 +64,10 @@ function leafletMap(el, onFail) {
     remove(k) { const old = objs.get(k); if (old) { m.removeLayer(old.layer); objs.delete(k); } },
     clear(prefix) { for (const k of [...objs.keys()]) if (!prefix || k.startsWith(prefix)) this.remove(k); },
     has(k) { return objs.has(k); },
-    fit() {
+    fit(keys) {
       const b = [];
-      for (const { o } of objs.values()) {
+      for (const [k, { o }] of objs) {
+        if (keys && !keys.includes(k)) continue;
         if (o.type === 'line') b.push(...o.pts);
         else if (o.type === 'circle') { const d = o.r / 111320; b.push([o.lat - d, o.lng - d * 1.25], [o.lat + d, o.lng + d * 1.25]); }
         else b.push([o.lat, o.lng]);
@@ -145,10 +146,11 @@ function svgMap(el) {
     remove(k) { objs.delete(k); draw(); },
     clear(prefix) { for (const k of [...objs.keys()]) if (!prefix || k.startsWith(prefix)) objs.delete(k); draw(); },
     has(k) { return objs.has(k); },
-    fit() {
+    fit(keys) {
       let a = 90, b = -90, c = 180, d = -180;
       const add = (lat, lng, r = 0) => { const dl = r / 111320, dg = dl / Math.cos((lat * Math.PI) / 180); a = Math.min(a, lat - dl); b = Math.max(b, lat + dl); c = Math.min(c, lng - dg); d = Math.max(d, lng + dg); };
-      for (const o of objs.values()) {
+      for (const [k, o] of objs) {
+        if (keys && !keys.includes(k)) continue;
         if (o.type === 'line') o.pts.forEach((p) => add(p[0], p[1]));
         else add(o.lat, o.lng, o.type === 'circle' ? o.r : 0);
       }
