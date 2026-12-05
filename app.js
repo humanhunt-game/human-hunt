@@ -319,8 +319,7 @@ function viewHome() {
     }
     const act = (e) => ['before', 'live'].includes(phase(e, now));
     const myJoin = events.find((e) => joined.has(e.id) && act(e) && e.owner !== store.uid);
-    const myHost = events.find((e) => e.owner === store.uid && act(e));
-    const busyCard = myHost ? `主催中の手配書が終わったら参加できます` : myJoin ? `参加中の手配書「${esc(myJoin.title)}」が終わったら参加できます` : '';
+    const busyCard = myJoin ? `参加中の手配書「${esc(myJoin.title)}」が終わったら参加できます` : '';
     $('#list').innerHTML = list.map((e) => {
       const p = phase(e, now);
       const own = e.owner === store.uid, fol = following.has(e.owner), jo = joined.has(e.id);
@@ -380,7 +379,7 @@ async function follow(target) {
 async function unfollow(target) {
   await store.del(`follows/${store.uid}_${target}`);
 }
-// 参加できるのは、開始前か開催中の手配書1つだけ（主催中の手配書がある間も参加できない）
+// 参加できるのは、開始前か開催中の手配書1つだけ（自分の主催とは同時にできる）
 async function busyWith(eid) {
   const now = store.now();
   const active = (e) => e && ['before', 'live'].includes(phase(e, now));
@@ -390,9 +389,7 @@ async function busyWith(eid) {
     const e = await store.get(`events/${j.id}`);
     if (active(e)) return { id: j.id, ...e, why: 'join' };
   }
-  const mine = await new Promise((res) => { const off = store.watchCol('events', (v) => { setTimeout(() => off(), 0); res(v); }, ['owner', '==', store.uid]); });
-  const host = mine.find((e) => e.id !== eid && active(e));
-  return host ? { ...host, why: 'host' } : null;
+  return null;
 }
 async function join(eid) {
   const busy = await busyWith(eid);
