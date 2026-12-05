@@ -671,14 +671,19 @@ function viewResult(id, e, box) {
     ? `<h2 class="res red">確保！</h2><p><b>${esc(e.winnerName)}</b> さんが ${esc(e.ownerName)} さんを見つけました</p>`
     : `<h2 class="res">逃げ切り</h2><p>${esc(e.ownerName)} さんが最後まで見つかりませんでした</p>`;
   box.innerHTML = `<div class="pad">${title}
+    <div id="sv"></div>
     <div class="card"><h3>神の視点（再生）</h3><div id="map" class="map rmap"></div>
       <input type="range" id="tt" min="0" max="1000" value="1000" class="wide"><div class="row small"><span id="tl" class="muted"></span><span class="sp"></span><button class="btn ghost sm" id="play">▶ 再生</button></div>
       <p class="muted small">赤＝ターゲット、青＝ハンター、黄＝その時刻のスキャン</p></div>
     <div class="card"><h3>スキャン回数ランキング</h3><div id="rank" class="small"></div><p class="muted small">本番では、逃げ切り時の分配に使う予定の順位です。</p></div>
-    <div class="card"><h3>位置の精度（テスト用）</h3><div id="gps" class="small"></div></div></div>`;
+    <div class="card"><h3>位置の精度（テスト用）</h3><div id="gps" class="small"></div></div>
+    <div class="card"><h3>テスト結果を Claude に渡す</h3>
+      <p class="small">このゲームの記録（距離・GPSの誤差・足あと・○・ヒント・アンケート）をまとめてコピーします。チャットに貼れば、面白さとGPSの判定を分析できます。全員のアンケートが終わってから押すのがおすすめです。</p>
+      <p class="muted small" id="svn"></p>
+      <button class="btn red" id="cpy">結果をコピー</button><textarea id="cpt" class="code" hidden readonly></textarea></div></div>`;
   const map = createMap($('#map'));
   addSub(() => map.destroy());
-  let trail = [], htrail = [], scans = [], circles = [], members = [], logs = [];
+  let trail = [], trailDoc = null, htrail = [], scans = [], circles = [], members = [], logs = [], hints = [];
   const T = () => e.start + ((end - e.start) * Number($('#tt').value)) / 1000;
   const lastBefore = (arr, t) => { let r = null; for (const p of arr) if (p.t <= t && (!r || p.t > r.t)) r = p; return r; };
   const draw = () => {
@@ -705,11 +710,13 @@ function viewResult(id, e, box) {
   let touched = false;
   const refresh = () => { draw(); if (!touched) map.fit(); };
   // 終了後の再生は、まとめたデータだけを読む（人数が増えても読み取り回数が増えにくい）
-  addSub(store.watchDoc(`events/${id}/trail/main`, (v) => { trail = (v && v.pts) || []; refresh(); }));
-  addSub(store.watchCol(`events/${id}/htrail`, (v) => { htrail = v; refresh(); }));
+  addSub(store.watchDoc(`events/${id}/trail/main`, (v) => { trailDoc = v; trail = (v && v.pts) || []; refresh(); survey(); }));
+  addSub(store.watchCol(`events/${id}/htrail`, (v) => { htrail = v; refresh(); survey(); }));
+  addSub(store.watchCol(`events/${id}/hints`, (v) => { hints = v; }));
   addSub(store.watchCol(`events/${id}/circles`, (v) => { circles = v; refresh(); }));
   addSub(store.watchCol(`events/${id}/members`, (v) => {
     members = v.sort((a, b) => (b.scans || 0) - (a.scans || 0));
+    survey();
     $('#rank').innerHTML = members.length ? `<table><tr><th>順位</th><th>名前</th><th>スキャン</th><th>かけら</th></tr>${members.map((m, i) => `<tr><td>${i + 1}</td><td>${esc(m.name)}</td><td>${m.scans || 0}</td><td>${m.kakera || 0}</td></tr>`).join('')}</table>` : '<p class="muted">参加者はいませんでした</p>';
   }));
   addSub(store.watchCol(`events/${id}/scanlog`, (v) => {
@@ -729,6 +736,77 @@ function viewResult(id, e, box) {
     timer = setInterval(() => { const v = Number($('#tt').value) + 5; $('#tt').value = Math.min(1000, v); draw(); if (v >= 1000) { clearInterval(timer); timer = null; $('#play').textContent = '▶ 再生'; } }, 60);
   };
   addSub(() => timer && clearInterval(timer));
+
+  // ---- 終了後アンケート（ターゲットは trail/main、ハンターは自分の htrail に保存。追加のルール設定は不要） ----
+  const answers = () => {
+    const out = [];
+    if (trailDoc && trailDoc.survey) out.push({ role: 'ターゲット', name: e.ownerName, ...trailDoc.survey });
+    htrail.forEach((d) => d.survey && out.push({ role: 'ハンター', name: d.name, ...d.survey }));
+    return out;
+  };
+  let draft = { fun: 0, again: '' };
+  function survey() {
+    const role = e.owner === store.uid ? 'target' : members.some((m) => m.id === store.uid) ? 'hunter' : null;
+    const mine = role === 'target' ? trailDoc && trailDoc.survey : role === 'hunter' ? (htrail.find((d) => d.id === store.uid) || {}).survey : null;
+    const n = answers().length, total = members.length + 1;
+    const svn = $('#svn');
+    if (svn) svn.textContent = `アンケート回答：${n}／${total}人`;
+    const box2 = $('#sv');
+    if (!box2) return;
+    if (!role) { box2.innerHTML = ''; return; }
+    if (mine) { box2.innerHTML = `<div class="card"><p class="small">アンケートありがとうございました（面白さ ${'★'.repeat(mine.fun)}）。</p></div>`; return; }
+    if (box2.dataset.open) return;
+    box2.dataset.open = '1';
+    box2.innerHTML = `<div class="card survey"><h3>30秒アンケート</h3>
+      <p class="small">面白さ</p><div class="row" id="fun">${[1, 2, 3, 4, 5].map((i) => `<button class="btn sm" data-f="${i}">${i}</button>`).join('')}</div>
+      <p class="muted small">1＝つまらない　5＝最高</p>
+      <label class="f">一番盛り上がった瞬間<input id="pk" maxlength="80" placeholder="例：○が小さくなって駅前に人が集まったとき"></label>
+      <label class="f">ダレた・困った瞬間<input id="dl" maxlength="80" placeholder="例：最初の30分なにもすることがなかった"></label>
+      <p class="small">また遊びたい？</p><div class="row" id="ag">${['はい', 'たぶん', 'いいえ'].map((x) => `<button class="btn sm" data-a="${x}">${x}</button>`).join('')}</div>
+      <button class="btn red wide" id="svb" style="margin-top:12px">送る</button></div>`;
+    $('#fun').onclick = (ev) => { const b = ev.target.closest('[data-f]'); if (!b) return; draft.fun = Number(b.dataset.f); $('#fun').querySelectorAll('button').forEach((x) => x.classList.toggle('red', x === b)); };
+    $('#ag').onclick = (ev) => { const b = ev.target.closest('[data-a]'); if (!b) return; draft.again = b.dataset.a; $('#ag').querySelectorAll('button').forEach((x) => x.classList.toggle('red', x === b)); };
+    $('#svb').onclick = async () => {
+      if (!draft.fun) return toast('面白さを1〜5で選んでください');
+      const ans = { fun: draft.fun, peak: $('#pk').value.trim(), dull: $('#dl').value.trim(), again: draft.again, t: store.now() };
+      $('#svb').disabled = true;
+      try {
+        if (role === 'target') await store.set(`events/${id}/trail/main`, { survey: ans }, true);
+        else await store.set(`events/${id}/htrail/${store.uid}`, { uid: store.uid, name: me.name, survey: ans }, true);
+        delete box2.dataset.open;
+        toast('送りました');
+      } catch (err) { console.warn(err); $('#svb').disabled = false; toast('送れませんでした。もう一度押してください', 'bad'); }
+    };
+  }
+
+  // ---- Claude に渡す用のまとめ ----
+  const mins = (t) => Math.round(((t - e.start) / 60000) * 10) / 10;
+  const r5 = (x) => (x == null ? null : Math.round(x * 1e5) / 1e5);
+  const pts = (arr) => (arr || []).slice().sort((p, q) => p.t - q.t).map((p) => [mins(p.t), r5(p.lat), r5(p.lng), p.acc ?? null]);
+  $('#cpy').onclick = () => {
+    const sum = {
+      kind: 'HUMAN HUNT test result v1',
+      note: '時刻は開始からの分。点は[分,緯度,経度,GPS誤差m]。scansは[分,名前,ターゲットとの距離m,ハンター誤差m,ターゲット誤差m,確保1/外れ0]',
+      title: e.title, status: e.status === 'captured' ? '確保' : '逃げ切り', winner: e.winnerName || null,
+      start: new Date(e.start).toISOString(), plannedMin: Math.round((e.end - e.start) / 60000), endedMin: mins(end),
+      captureR: e.captureR, rules: RULES,
+      rounds: (e.rounds || []).map((r) => [mins(r.t), r.r]),
+      circles: circles.slice().sort((p, q) => p.k - q.k).map((c) => [c.k, mins(c.t), c.r, r5(c.lat), r5(c.lng)]),
+      hints: hints.slice().sort((p, q) => p.t - q.t).map((h) => [mins(h.t), h.text]),
+      target: { name: e.ownerName, trail: pts(trail) },
+      hunters: members.map((m) => {
+        const d = htrail.find((x) => x.id === m.id) || {};
+        return { name: m.name, joinedMin: m.joinedAt ? mins(m.joinedAt) : null, scans: m.scans || 0, kakera: m.kakera || 0, points: m.points, trail: pts(d.pts) };
+      }),
+      scans: logs.slice().sort((p, q) => p.t - q.t).map((l) => [mins(l.t), l.name, l.dist, l.accH ?? null, l.accT ?? null, l.hit ? 1 : 0]),
+      survey: answers().map(({ t, ...rest }) => rest),
+    };
+    const text = 'HUMAN HUNT のテスト結果です。分析してください。\n' + JSON.stringify(sum);
+    const ta = $('#cpt');
+    ta.value = text;
+    ta.hidden = false;
+    copyText(text, ta);
+  };
 }
 
 boot();
