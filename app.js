@@ -73,8 +73,7 @@ async function boot() {
     return;
   }
   window.HH = { store };
-  const u = await store.get(`users/${store.uid}`);
-  me = u || { name: '' };
+  await loadMe();
   document.addEventListener('click', (ev) => {
     const a = ev.target.closest('a[href^="#/"]');
     if (!a) return;
@@ -83,6 +82,9 @@ async function boot() {
   });
   if (store.mode === 'demo') startDemoReferees();
   route();
+}
+async function loadMe() {
+  me = (store.uid && (await store.get(`users/${store.uid}`))) || { name: '' };
 }
 let curRoute = '#/';
 function go(h) { curRoute = h; route(); }
@@ -123,6 +125,7 @@ function reset() { cleanup.forEach((f) => { try { f(); } catch (e) {} }); cleanu
 function route() {
   reset();
   window.scrollTo(0, 0);
+  if (!store.uid) return viewAuth(authMode);
   if (!me.name || !me.handle) return viewName();
   const h = curRoute.replace(/^#/, '');
   if (h === '/new') return viewNew();
@@ -140,12 +143,87 @@ function topbar(back) {
   return `<header class="top">${back ? '<a class="back" href="#/">‹</a>' : ''}<a href="#/" class="logo">HUMAN <b>HUNT</b></a><span class="sp"></span>${demo}<a class="me" href="#/u/${esc(me.handle || '')}">${esc(me.name)}</a></header>`;
 }
 
+// ---------- ログイン／アカウント作成 ----------
+let authMode = 'start';
+const AUTH_ERR = {
+  'auth/email-already-in-use': 'このメールアドレスはもう登録されています。「ログイン」から入ってください',
+  'auth/invalid-email': 'メールアドレスの形が正しくありません',
+  'auth/weak-password': 'パスワードは6文字以上にしてください',
+  'auth/missing-password': 'パスワードを入れてください',
+  'auth/invalid-credential': 'メールアドレスかパスワードが違います',
+  'auth/wrong-password': 'メールアドレスかパスワードが違います',
+  'auth/user-not-found': 'メールアドレスかパスワードが違います',
+  'auth/too-many-requests': '何度も失敗したので、少し時間をおいてからもう一度試してください',
+  'auth/network-request-failed': '通信できませんでした。電波のよい場所でもう一度試してください',
+  'auth/operation-not-allowed': 'メールでのログインがまだオンになっていません（運営者がFirebaseで設定します）',
+  'auth/credential-already-in-use': 'このメールアドレスは別のアカウントで使われています',
+  'demo/no-mail': 'デモではメールを送れません',
+};
+const authMsg = (e) => AUTH_ERR[e && e.code] || 'うまくいきませんでした。もう一度試してください';
+function viewAuth(mode) {
+  authMode = mode;
+  const demo = store.mode === 'demo' ? '<p class="muted small">デモモード：アカウントはこの端末の中だけに作られます。</p>' : '';
+  if (mode === 'start') {
+    app.innerHTML = `<div class="pad center welcome">
+      <p class="logo big">HUMAN <b>HUNT</b></p>
+      <p class="tag">自分に懸賞をかけて、街に紛れる。<br>手配書を見て、街で探し出す。</p>
+      <button class="btn red wide" id="toSign">アカウントを作成</button>
+      <button class="btn ghost wide" id="toLogin">ログイン</button>${demo}</div>`;
+    $('#toSign').onclick = () => viewAuth('signup');
+    $('#toLogin').onclick = () => viewAuth('login');
+    return;
+  }
+  const isSign = mode === 'signup', isReset = mode === 'reset';
+  app.innerHTML = `<div class="pad center">
+    <p class="logo big">HUMAN <b>HUNT</b></p>
+    <h2>${isSign ? 'アカウントを作成' : isReset ? 'パスワードの再設定' : 'ログイン'}</h2>
+    ${store.anon && isSign ? '<p class="small">今の端末のアカウント（ニックネーム・ID・フォロー）を、そのまま引き継ぎます。</p>' : ''}
+    <form id="af">
+      <label class="f">メールアドレス<input id="em" type="email" autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false"></label>
+      ${isReset ? '' : `<label class="f">パスワード${isSign ? '（6文字以上）' : ''}<input id="pw" type="password" autocomplete="${isSign ? 'new-password' : 'current-password'}"></label>`}
+      <p class="err small" id="ae"></p>
+      <button class="btn red wide" id="ab">${isSign ? '作成して次へ' : isReset ? '再設定のメールを送る' : 'ログイン'}</button>
+    </form>
+    <div class="links small">
+      ${isSign ? '<button class="link" data-m="login">アカウントをお持ちの方はログイン</button>' : ''}
+      ${mode === 'login' ? '<button class="link" data-m="signup">はじめての方はアカウントを作成</button><button class="link" data-m="reset">パスワードを忘れた</button>' : ''}
+      ${isReset ? '<button class="link" data-m="login">ログインに戻る</button>' : ''}
+      ${store.anon ? '' : '<button class="link" data-m="start">戻る</button>'}
+    </div>${demo}</div>`;
+  app.querySelectorAll('[data-m]').forEach((b) => (b.onclick = () => (b.dataset.m === 'start' && store.anon ? go('#/') : viewAuth(b.dataset.m))));
+  $('#af').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const email = $('#em').value.trim();
+    const pw = isReset ? '' : $('#pw').value;
+    $('#ae').textContent = '';
+    if (!email) return ($('#ae').textContent = 'メールアドレスを入れてください');
+    $('#ab').disabled = true;
+    try {
+      if (isReset) { await store.resetPassword(email); toast('再設定のメールを送りました'); viewAuth('login'); return; }
+      if (isSign) await store.signUp(email, pw); else await store.signIn(email, pw);
+      await loadMe();
+      authMode = 'start';
+      go('#/');
+    } catch (err) {
+      console.warn(err);
+      $('#ae').textContent = authMsg(err);
+      $('#ab').disabled = false;
+    }
+  };
+}
+async function logout() {
+  await store.signOut();
+  me = { name: '' };
+  authMode = 'start';
+  go('#/');
+}
+
 // ---------- アカウント（ニックネームとユーザーID） ----------
 const HANDLE_RE = /^[a-z0-9_]{3,15}$/;
 function viewName() {
   app.innerHTML = `<div class="pad center">
     <p class="logo big">HUMAN <b>HUNT</b></p>
-    <p class="muted">テスト版${store.mode === 'demo' ? '（デモモード：この端末の中だけで動きます）' : ''}</p>
+    <p class="muted">プロフィールを決めましょう</p>
     <label class="f">ニックネーム<input id="nm" maxlength="20" placeholder="例：ハンター1号" autocomplete="off" value="${esc(me.name || '')}"></label>
     <label class="f">ユーザーID（あとから変えられません）<span class="idin"><span>@</span><input id="hd" maxlength="15" placeholder="hunter_01" autocomplete="off" autocapitalize="off" spellcheck="false"></span></label>
     <p class="muted small" id="hdmsg">半角の英小文字・数字・_ で3〜15文字。ほかの人はこのIDであなたを探してフォローできます。</p>
@@ -190,13 +268,18 @@ function viewProfile(handle) {
         <div><h2>${esc(user.name)}</h2><p class="muted">@${esc(user.handle)}</p></div></div>
         <div class="stats two"><div><span class="muted small">フォロワー</span><b>${followers.length}</b></div><div><span class="muted small">フォロー中</span><b>${following.length}</b></div></div>
         ${mine
-          ? `<div class="card"><h3>あなたのID</h3><p class="small">このIDを友だちに教えると、検索してフォローしてもらえます。</p><div class="row"><input id="myid" readonly value="@${esc(user.handle)}"><button class="btn" id="cp">コピー</button></div></div>`
+          ? `<div class="card"><h3>あなたのID</h3><p class="small">このIDを友だちに教えると、検索してフォローしてもらえます。</p><div class="row"><input id="myid" readonly value="@${esc(user.handle)}"><button class="btn" id="cp">コピー</button></div></div>
+             <div class="card"><h3>アカウント</h3>${store.email ? `<p class="small">ログイン中：${esc(store.email)}</p><button class="btn ghost" id="lo">ログアウト</button>` : `<p class="small">メールアドレスを登録すると、機種変更してもログインできます。</p><button class="btn red" id="reg">メールアドレスを登録</button>`}</div>`
           : `<button class="btn ${amFollowing ? '' : 'red'} wide" id="fb">${amFollowing ? 'フォロー中（タップで解除）' : 'フォローする'}</button>`}
         <div class="card"><h3>手配書</h3>${evs.length ? evs.map((e) => `<p><a class="lk" href="#/e/${esc(e.id)}">${esc(e.title)}</a> <span class="muted small">${hm(e.start)}・${{ live: '開催中', before: '開始前', captured: '確保された', escaped: '逃げ切った' }[phase(e, now)]}</span></p>`).join('') : '<p class="muted small">まだありません</p>'}</div>`;
       const fb = $('#fb');
       if (fb) fb.onclick = async () => { fb.disabled = true; if (amFollowing) await unfollow(uid); else await follow(uid); };
       const cp = $('#cp');
       if (cp) cp.onclick = () => copyText('@' + user.handle, $('#myid'));
+      const lo = $('#lo');
+      if (lo) lo.onclick = logout;
+      const rg = $('#reg');
+      if (rg) rg.onclick = () => viewAuth('signup');
     };
     cleanup.push(store.watchDoc(`users/${uid}`, (v) => { user = v; draw(); }));
     cleanup.push(store.watchCol('follows', (v) => { followers = v; amFollowing = v.some((f) => f.follower === store.uid); draw(); }, ['target', '==', uid]));
@@ -215,6 +298,7 @@ function viewHome() {
   try { tab = sessionStorage.getItem('hh_tab') || 'follow'; } catch (e) {}
   app.innerHTML = `${topbar()}
     <form class="search" id="sf"><span>@</span><input id="sq" placeholder="ユーザーIDで探す" autocapitalize="off" spellcheck="false"><button class="btn sm">探す</button></form>
+    ${store.anon ? '<div class="banner small">今のアカウントはこの端末だけのものです。<button class="link" id="regb">メールアドレスを登録</button>すると、機種変更してもログインできます。</div>' : ''}
     <div class="tabs"><button data-t="follow">フォロー中</button><button data-t="all">みんなの手配書</button></div>
     <div id="list" class="list"></div>
     <a class="fab" href="#/new">＋ ターゲットとして開催</a>
@@ -276,8 +360,10 @@ function viewHome() {
       go(`#/e/${e.id}`);
     }
   };
+  const rb = $('#regb');
+  if (rb) rb.onclick = () => viewAuth('signup');
   const rs = $('#reset');
-  if (rs) rs.onclick = () => { store.reset(); me = { name: '' }; stopDemoReferees(); startDemoReferees(); go('#/'); };
+  if (rs) rs.onclick = () => { store.reset(); store.setUid(null); me = { name: '' }; stopDemoReferees(); startDemoReferees(); go('#/'); };
 }
 async function follow(target) {
   await store.set(`follows/${store.uid}_${target}`, { follower: store.uid, target, t: store.now() });
@@ -656,9 +742,9 @@ async function switcher() {
     const b = ev.target.closest('[data-u]');
     if (!b) return;
     close();
-    if (b.dataset.u === '__new') store.setUid('u' + Math.random().toString(36).slice(2, 9));
-    else store.setUid(b.dataset.u);
-    me = (await store.get(`users/${store.uid}`)) || { name: '' };
+    if (b.dataset.u === '__new') { await logout(); return; }
+    store.setUid(b.dataset.u);
+    await loadMe();
     route();
   };
   document.body.appendChild(sh);

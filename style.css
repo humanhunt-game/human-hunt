@@ -111,3 +111,10 @@ a.me { text-decoration:underline; text-underline-offset:3px; }
 .code { width:100%; min-height:120px; font-family:ui-monospace,Menlo,monospace; font-size:12px; background:#0b0c10; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; margin:8px 0; }
 .leaflet-control-zoom a { width:40px !important; height:40px !important; line-height:40px !important; font-size:22px !important; }
 .survey .row .btn { min-width:44px; }
+
+.welcome .tag { font-size:17px; line-height:1.8; margin:8px 0 28px; }
+.welcome .btn { margin-top:12px; }
+.links { display:flex; flex-direction:column; gap:12px; align-items:center; margin-top:16px; }
+.err { color:#FF6A4D; min-height:1em; }
+.banner { margin:12px 16px 0; padding:10px 12px; border-radius:10px; background:rgba(242,199,68,.14); border:1px solid rgba(242,199,68,.5); }
+.banner .link { color:var(--gold); padding:0 2px; }

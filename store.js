@@ -3,19 +3,28 @@ const FB = 'https://www.gstatic.com/firebasejs/10.12.2/';
 
 export async function makeFirebaseStore(cfg) {
   const { initializeApp } = await import(FB + 'firebase-app.js');
-  const { getAuth, signInAnonymously } = await import(FB + 'firebase-auth.js');
+  const A = await import(FB + 'firebase-auth.js');
   const fs = await import(FB + 'firebase-firestore.js');
   const app = initializeApp(cfg);
-  const auth = getAuth(app);
+  const auth = A.getAuth(app);
   const db = fs.getFirestore(app);
-  await auth.authStateReady(); // 前回のログインを復元してから判断する（再読み込みで別人にならないように）
-  if (!auth.currentUser) await signInAnonymously(auth);
-  const uid = auth.currentUser.uid;
+  await auth.authStateReady(); // 前回のログインを復元してから判断する
   const q = (c, w) => (w ? fs.query(fs.collection(db, c), fs.where(w[0], w[1], w[2])) : fs.collection(db, c));
   const warn = (e) => console.warn('[store]', e.code || e.message);
-  return {
+  const api = {
     mode: 'firebase',
-    uid,
+    uid: null, anon: false, email: null,
+    // アカウント：メールアドレスとパスワード。以前の「端末だけのアカウント」でログイン中なら、そのまま引き継ぐ
+    async signUp(email, pw) {
+      const cur = auth.currentUser;
+      const c = cur && cur.isAnonymous
+        ? await A.linkWithCredential(cur, A.EmailAuthProvider.credential(email, pw))
+        : await A.createUserWithEmailAndPassword(auth, email, pw);
+      sync(c.user);
+    },
+    async signIn(email, pw) { const c = await A.signInWithEmailAndPassword(auth, email, pw); sync(c.user); },
+    async signOut() { await A.signOut(auth); sync(null); },
+    resetPassword: (email) => A.sendPasswordResetEmail(auth, email),
     now: () => Date.now(),
     get: async (p) => { const s = await fs.getDoc(fs.doc(db, p)); return s.exists() ? s.data() : null; },
     set: (p, d, merge) => fs.setDoc(fs.doc(db, p), d, merge ? { merge: true } : {}),
@@ -26,6 +35,9 @@ export async function makeFirebaseStore(cfg) {
     watchDoc: (p, cb) => fs.onSnapshot(fs.doc(db, p), (s) => cb(s.exists() ? s.data() : null), warn),
     watchCol: (c, cb, w) => fs.onSnapshot(q(c, w), (s) => cb(s.docs.map((d) => ({ id: d.id, ...d.data() }))), warn),
   };
+  const sync = (u) => { api.uid = u ? u.uid : null; api.anon = !!(u && u.isAnonymous); api.email = (u && u.email) || null; };
+  sync(auth.currentUser);
+  return api;
 }
 
 // ---- デモ：同じブラウザのタブ同士でデータを共有する ----
@@ -43,9 +55,10 @@ export function makeLocalStore() {
     if (params.get('u') === 'new') sessionStorage.removeItem('hh_uid');
     uid = sessionStorage.getItem('hh_uid') || (params.get('u') === 'new' ? null : ls && ls.getItem('hh_uid_last'));
   } catch (e) {}
-  if (!uid) uid = 'u' + Math.random().toString(36).slice(2, 9);
-  const remember = (id) => { try { sessionStorage.setItem('hh_uid', id); } catch (e) {} try { ls && ls.setItem('hh_uid_last', id); } catch (e) {} };
-  remember(uid);
+  const remember = (id) => {
+    try { if (id) sessionStorage.setItem('hh_uid', id); else sessionStorage.removeItem('hh_uid'); } catch (e) {}
+    try { if (ls) { if (id) ls.setItem('hh_uid_last', id); else ls.removeItem('hh_uid_last'); } } catch (e) {}
+  };
 
   // テスト用の時間の早送り（?speed=20 で20倍）
   const speed = Number(params.get('speed') || 1);
@@ -72,6 +85,26 @@ export function makeLocalStore() {
     mode: 'demo',
     uid,
     setUid(id) { api.uid = id; remember(id); },
+    anon: false, email: null,
+    // デモのアカウント（この端末の中だけ。パスワードは本物のサービスでは使わないでください）
+    async signUp(email, pw) {
+      email = email.trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw { code: 'auth/invalid-email' };
+      if (pw.length < 6) throw { code: 'auth/weak-password' };
+      const db = load();
+      if (db['auth/' + email]) throw { code: 'auth/email-already-in-use' };
+      const id = api.uid || 'u' + Math.random().toString(36).slice(2, 9);
+      db['auth/' + email] = { pw, uid: id }; save(db); changed();
+      api.setUid(id); api.email = email;
+    },
+    async signIn(email, pw) {
+      email = email.trim().toLowerCase();
+      const a = load()['auth/' + email];
+      if (!a || a.pw !== pw) throw { code: 'auth/invalid-credential' };
+      api.setUid(a.uid); api.email = email;
+    },
+    async signOut() { api.setUid(null); api.email = null; },
+    async resetPassword() { throw { code: 'demo/no-mail' }; },
     speed,
     now,
     get: async (p) => clone(load()[p] ?? null),
