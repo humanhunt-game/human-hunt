@@ -146,8 +146,8 @@ function viewName() {
   app.innerHTML = `<div class="pad center">
     <p class="logo big">HUMAN <b>HUNT</b></p>
     <p class="muted">テスト版${store.mode === 'demo' ? '（デモモード：この端末の中だけで動きます）' : ''}</p>
-    <label class="f">ニックネーム<input id="nm" maxlength="20" placeholder="例：かい" autocomplete="off" value="${esc(me.name || '')}"></label>
-    <label class="f">ユーザーID（あとから変えられません）<span class="idin"><span>@</span><input id="hd" maxlength="15" placeholder="kai_hunt" autocomplete="off" autocapitalize="off" spellcheck="false"></span></label>
+    <label class="f">ニックネーム<input id="nm" maxlength="20" placeholder="例：ハンター1号" autocomplete="off" value="${esc(me.name || '')}"></label>
+    <label class="f">ユーザーID（あとから変えられません）<span class="idin"><span>@</span><input id="hd" maxlength="15" placeholder="hunter_01" autocomplete="off" autocapitalize="off" spellcheck="false"></span></label>
     <p class="muted small" id="hdmsg">半角の英小文字・数字・_ で3〜15文字。ほかの人はこのIDであなたを探してフォローできます。</p>
     <button class="btn red wide" id="go">はじめる</button></div>`;
   const hd = $('#hd');
