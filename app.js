@@ -51,6 +51,7 @@ function toast(msg, kind = '') {
 }
 function phase(e, now) {
   if (!e) return 'none';
+  if (e.status === 'cancelled') return 'cancelled';
   if (e.status === 'captured') return 'captured';
   if (e.status === 'escaped' || now >= e.end) return 'escaped';
   if (now < e.start) return 'before';
@@ -272,7 +273,7 @@ function viewProfile(handle) {
           ? `<div class="card"><h3>あなたのID</h3><p class="small">このIDを友だちに教えると、検索してフォローしてもらえます。</p><div class="row"><input id="myid" readonly value="@${esc(user.handle)}"><button class="btn" id="cp">コピー</button></div></div>
              <div class="card"><h3>アカウント</h3>${store.email ? `<p class="small">ログイン中：${esc(store.email)}</p><button class="btn ghost" id="lo">ログアウト</button>` : `<p class="small">メールアドレスを登録すると、機種変更してもログインできます。</p><button class="btn red" id="reg">メールアドレスを登録</button>`}</div>`
           : `<button class="btn ${amFollowing ? '' : 'red'} wide" id="fb">${amFollowing ? 'フォロー中（タップで解除）' : 'フォローする'}</button>`}
-        <div class="card"><h3>手配書</h3>${evs.length ? evs.map((e) => `<p><a class="lk" href="#/e/${esc(e.id)}">${esc(e.title)}</a> <span class="muted small">${hm(e.start)}・${{ live: '開催中', before: '開始前', captured: '確保された', escaped: '逃げ切った' }[phase(e, now)]}</span></p>`).join('') : '<p class="muted small">まだありません</p>'}</div>`;
+        <div class="card"><h3>手配書</h3>${evs.length ? evs.map((e) => `<p><a class="lk" href="#/e/${esc(e.id)}">${esc(e.title)}</a> <span class="muted small">${hm(e.start)}・${{ live: '開催中', before: '開始前', captured: '確保された', escaped: '逃げ切った', cancelled: '中止' }[phase(e, now)]}</span></p>`).join('') : '<p class="muted small">まだありません</p>'}</div>`;
       const fb = $('#fb');
       if (fb) fb.onclick = async () => { fb.disabled = true; if (amFollowing) await unfollow(uid); else await follow(uid); };
       const cp = $('#cp');
@@ -309,8 +310,8 @@ function viewHome() {
     const now = store.now();
     const following = new Set(follows.map((f) => f.target));
     const joined = new Set(joins.map((j) => j.id));
-    let list = events.filter((e) => tab === 'all' || following.has(e.owner) || e.owner === store.uid);
-    const rank = (e) => ({ live: 0, before: 1, captured: 2, escaped: 2 }[phase(e, now)]);
+    let list = events.filter((e) => (e.status !== 'cancelled' || e.owner === store.uid) && (tab === 'all' || following.has(e.owner) || e.owner === store.uid));
+    const rank = (e) => ({ live: 0, before: 1, captured: 2, escaped: 2, cancelled: 3 }[phase(e, now)]);
     list.sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 ? b.start - a.start : a.start - b.start));
     if (!list.length) {
       $('#list').innerHTML = `<p class="pad muted">${tab === 'follow' ? 'フォロー中のターゲットの手配書はまだありません。「みんなの手配書」から探してみてください。' : 'まだ手配書がありません。右下から開催できます。'}</p>`;
@@ -319,9 +320,10 @@ function viewHome() {
     $('#list').innerHTML = list.map((e) => {
       const p = phase(e, now);
       const own = e.owner === store.uid, fol = following.has(e.owner), jo = joined.has(e.id);
-      const st = { live: `<span class="st live">開催中</span>`, before: `<span class="st">${hm(e.start)} 開始</span>`, captured: `<span class="st end">確保された</span>`, escaped: `<span class="st end">逃げ切った</span>` }[p];
+      const st = { live: `<span class="st live">開催中</span>`, before: `<span class="st">${hm(e.start)} 開始</span>`, captured: `<span class="st end">確保された</span>`, escaped: `<span class="st end">逃げ切った</span>`, cancelled: `<span class="st end">中止</span>` }[p];
       let btn;
-      if (own) btn = `<a class="btn" href="#/e/${e.id}">開催者として開く</a>`;
+      if (p === 'cancelled') btn = `<span class="muted small">この手配書は中止になりました</span>`;
+      else if (own) btn = `<a class="btn" href="#/e/${e.id}">開催者として開く</a>`;
       else if (p === 'captured' || p === 'escaped') btn = `<a class="btn ghost" href="#/e/${e.id}">結果を見る</a>`;
       else if (jo) btn = `<a class="btn red" href="#/e/${e.id}">開く</a>`;
       else if (fol) btn = `<button class="btn red" data-join="${e.id}">参加する</button>`;
@@ -483,11 +485,12 @@ function viewEvent(id) {
     const now = store.now();
     const p = phase(ev, now);
     const role = ev.owner === store.uid ? 'target' : member ? 'hunter' : 'guest';
-    const kind = p === 'captured' || p === 'escaped' ? 'result' : role;
+    const kind = p === 'cancelled' ? 'cancelled' : p === 'captured' || p === 'escaped' ? 'result' : role;
     if (kind === shown) return;
     shown = kind;
     sub.forEach((f) => f()); sub = [];
     const box = $('#ev');
+    if (kind === 'cancelled') { box.innerHTML = `<div class="pad"><h2 class="res">中止</h2><p>${esc(ev.ownerName)} さんの手配書「${esc(ev.title)}」は中止になりました。</p><p><a class="btn" href="#/">ホームへ</a></p></div>`; return; }
     if (kind === 'result') return viewResult(id, ev, box);
     if (kind === 'target') return viewTarget(id, () => ev, box);
     if (kind === 'hunter') return viewHunter(id, () => ev, box);
@@ -622,7 +625,15 @@ function viewTarget(id, getE, box) {
         <div class="row"><input id="ht" maxlength="40" placeholder="例：赤いキャップ"><button class="btn red" id="hb">出す</button></div>
         <p class="muted small">一度出したヒントは変えられません。</p><div id="hints" class="small"></div></div>
       <div id="rules"></div>
+      <div class="card"><h3>中止する</h3><p class="small">天気や体調などで続けられないときは、手配書を中止できます。参加しているハンターにも「中止」と表示されます。</p>
+        <div id="cx"><button class="btn ghost" id="cx1">この手配書を中止する</button></div></div>
     </div></div>`;
+  const askCancel = () => {
+    $('#cx').innerHTML = `<p class="small warn-t">本当に中止しますか？ 元には戻せません。</p><div class="row"><button class="btn red" id="cx2">中止する</button><button class="btn ghost" id="cx3">やめる</button></div>`;
+    $('#cx2').onclick = async () => { $('#cx2').disabled = true; await store.update(`events/${id}`, { status: 'cancelled', cancelledAt: store.now() }); toast('中止しました'); };
+    $('#cx3').onclick = () => { $('#cx').innerHTML = '<button class="btn ghost" id="cx1">この手配書を中止する</button>'; $('#cx1').onclick = askCancel; };
+  };
+  $('#cx1').onclick = askCancel;
   const map = createMap($('#map'));
   addSub(() => map.destroy());
   let pos = null, members = {}, circles = [], scans = [], fitted = false;
