@@ -317,6 +317,10 @@ function viewHome() {
       $('#list').innerHTML = `<p class="pad muted">${tab === 'follow' ? 'フォロー中のターゲットの手配書はまだありません。「みんなの手配書」から探してみてください。' : 'まだ手配書がありません。右下から開催できます。'}</p>`;
       return;
     }
+    const act = (e) => ['before', 'live'].includes(phase(e, now));
+    const myJoin = events.find((e) => joined.has(e.id) && act(e) && e.owner !== store.uid);
+    const myHost = events.find((e) => e.owner === store.uid && act(e));
+    const busyCard = myHost ? `主催中の手配書が終わったら参加できます` : myJoin ? `参加中の手配書「${esc(myJoin.title)}」が終わったら参加できます` : '';
     $('#list').innerHTML = list.map((e) => {
       const p = phase(e, now);
       const own = e.owner === store.uid, fol = following.has(e.owner), jo = joined.has(e.id);
@@ -326,6 +330,7 @@ function viewHome() {
       else if (own) btn = `<a class="btn" href="#/e/${e.id}">開催者として開く</a>`;
       else if (p === 'captured' || p === 'escaped') btn = `<a class="btn ghost" href="#/e/${e.id}">結果を見る</a>`;
       else if (jo) btn = `<a class="btn red" href="#/e/${e.id}">開く</a>`;
+      else if (busyCard) btn = `<span class="muted small">${busyCard}</span>`;
       else if (fol) btn = `<button class="btn red" data-join="${e.id}">参加する</button>`;
       else btn = `<button class="btn red" data-join="${e.id}" data-follow="1">フォローして参加</button>`;
       const fbtn = own ? '' : `<button class="fol ${fol ? 'on' : ''}" data-fol="${e.owner}">${fol ? 'フォロー中' : 'フォロー'}</button>`;
@@ -336,7 +341,7 @@ function viewHome() {
         <p class="wtitle">${esc(e.title)}</p>
         ${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
         ${e.desc ? `<p class="small">${esc(e.desc)}</p>` : ''}
-        <p class="muted small">${hm(e.start)}〜${clock(e.end)}・確保の範囲 ${e.captureR}m</p>
+        <p class="muted small">${hm(e.start)}〜${clock(e.end)}・確保の範囲 ${e.captureR}m・<b class="cnt">参加 ${e.memberCount || 0}人</b></p>
         <div class="row">${btn}</div></div>`;
     }).join('');
   };
@@ -358,9 +363,10 @@ function viewHome() {
     if (j) {
       const e = events.find((x) => x.id === j.dataset.join);
       j.disabled = true;
+      const busy = await busyWith(e.id);
+      if (busy) { j.disabled = false; return toast(`${busy.why === 'host' ? '主催中' : '参加中'}の手配書「${busy.title}」が終わるまで、ほかには参加できません`, 'bad'); }
       if (j.dataset.follow) await follow(e.owner);
-      await join(e.id);
-      go(`#/e/${e.id}`);
+      if (await join(e.id)) go(`#/e/${e.id}`); else j.disabled = false;
     }
   };
   const rb = $('#regb');
@@ -374,10 +380,36 @@ async function follow(target) {
 async function unfollow(target) {
   await store.del(`follows/${store.uid}_${target}`);
 }
+// 参加できるのは、開始前か開催中の手配書1つだけ（主催中の手配書がある間も参加できない）
+async function busyWith(eid) {
+  const now = store.now();
+  const active = (e) => e && ['before', 'live'].includes(phase(e, now));
+  const joins = await new Promise((res) => { const off = store.watchCol(`users/${store.uid}/joins`, (v) => { setTimeout(() => off(), 0); res(v); }); });
+  for (const j of joins) {
+    if (j.id === eid) continue;
+    const e = await store.get(`events/${j.id}`);
+    if (active(e)) return { id: j.id, ...e, why: 'join' };
+  }
+  const mine = await new Promise((res) => { const off = store.watchCol('events', (v) => { setTimeout(() => off(), 0); res(v); }, ['owner', '==', store.uid]); });
+  const host = mine.find((e) => e.id !== eid && active(e));
+  return host ? { ...host, why: 'host' } : null;
+}
 async function join(eid) {
+  const busy = await busyWith(eid);
+  if (busy) {
+    toast(busy.why === 'host' ? `主催中の手配書「${busy.title}」が終わるまで、ほかには参加できません` : `参加中の手配書「${busy.title}」が終わるまで、ほかには参加できません`, 'bad');
+    return false;
+  }
   const m = await store.get(`events/${eid}/members/${store.uid}`);
-  if (!m) await store.set(`events/${eid}/members/${store.uid}`, { name: me.name, joinedAt: store.now(), points: RULES.startPoints, kakera: 0, scans: 0 });
+  if (!m) {
+    // 参加と人数のカウントを同時に書く（ルールで「1人1回だけ+1」を確かめる）
+    await store.batch([
+      { op: 'set', path: `events/${eid}/members/${store.uid}`, data: { name: me.name, joinedAt: store.now(), points: RULES.startPoints, kakera: 0, scans: 0 } },
+      { op: 'inc', path: `events/${eid}`, field: 'memberCount' },
+    ]);
+  }
   await store.set(`users/${store.uid}/joins/${eid}`, { t: store.now() });
+  return true;
 }
 
 // ---------- 開催する ----------
@@ -521,17 +553,26 @@ function viewGuest(id, e, box) {
     <div class="wname"><b>${esc(e.ownerName)}</b></div>
     <p class="wtitle">${esc(e.title)}</p>${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
     ${e.desc ? `<p>${esc(e.desc)}</p>` : ''}<p class="muted small">${hm(e.start)}〜${clock(e.end)}</p>
+    <p class="small"><b class="cnt" id="gc">参加 ${e.memberCount || 0}人</b></p>
     <div class="row"><button class="btn red" id="jn">参加する</button></div></div>${rulesBox(e)}</div>`;
+  addSub(store.watchDoc(`events/${id}`, (v) => { const g = $('#gc'); if (g && v) g.textContent = `参加 ${v.memberCount || 0}人`; }));
   let following = false;
   addSub(store.watchDoc(`follows/${store.uid}_${e.owner}`, (v) => { following = !!v; $('#jn').textContent = following ? '参加する' : 'フォローして参加'; }));
-  $('#jn').onclick = async () => { $('#jn').disabled = true; if (!following) await follow(e.owner); await join(id); };
+  $('#jn').onclick = async () => {
+    $('#jn').disabled = true;
+    const busy = await busyWith(id);
+    if (busy) { $('#jn').disabled = false; return toast(`${busy.why === 'host' ? '主催中' : '参加中'}の手配書「${busy.title}」が終わるまで、ほかには参加できません`, 'bad'); }
+    if (!following) await follow(e.owner);
+    if (!(await join(id))) $('#jn').disabled = false;
+  };
 }
 
 function statusBar(e, now) {
   const p = phase(e, now);
-  if (p === 'before') return `<b>開始まで ${left(e.start - now)}</b>`;
+  const cnt = `<span>参加 ${e.memberCount || 0}人</span>`;
+  if (p === 'before') return `<b>開始まで ${left(e.start - now)}</b>${cnt}`;
   const next = e.rounds.find((r) => r.t > now);
-  return `<b>残り ${left(e.end - now)}</b>${next ? `<span>次の○まで ${left(next.t - now)}</span>` : '<span>最後の○が出ています</span>'}`;
+  return `<b>残り ${left(e.end - now)}</b>${next ? `<span>次の○まで ${left(next.t - now)}</span>` : '<span>最後の○が出ています</span>'}${cnt}`;
 }
 function latestCircle(circles) {
   return circles.filter((c) => !c.skip).sort((a, b) => b.k - a.k)[0] || null;

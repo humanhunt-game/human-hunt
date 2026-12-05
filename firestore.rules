@@ -46,9 +46,14 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.resource.data.owner == me()
         && request.resource.data.status == 'scheduled';
-      allow update: if signedIn()
-        && resource.data.owner == me()
-        && request.resource.data.owner == resource.data.owner;
+      // 主催者は自由に更新できる。参加者は、自分の参加と同時に「参加人数」を1だけ増やせる
+      allow update: if signedIn() && (
+        (resource.data.owner == me() && request.resource.data.owner == resource.data.owner)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount'])
+            && request.resource.data.memberCount == resource.data.get('memberCount', 0) + 1
+            && !exists(/databases/$(database)/documents/events/$(eid)/members/$(me()))
+            && existsAfter(/databases/$(database)/documents/events/$(eid)/members/$(me())))
+      );
 
       match /members/{uid} {
         allow read: if signedIn();

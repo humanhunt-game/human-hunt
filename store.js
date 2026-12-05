@@ -31,6 +31,15 @@ export async function makeFirebaseStore(cfg) {
     update: (p, d) => fs.updateDoc(fs.doc(db, p), d),
     add: async (c, d) => (await fs.addDoc(fs.collection(db, c), d)).id,
     del: (p) => fs.deleteDoc(fs.doc(db, p)),
+    // まとめて書く（全部成功するか、全部失敗するか）。inc は数を1つ増やす
+    batch: async (ops) => {
+      const b = fs.writeBatch(db);
+      for (const o of ops) {
+        if (o.op === 'set') b.set(fs.doc(db, o.path), o.data);
+        if (o.op === 'inc') b.update(fs.doc(db, o.path), { [o.field]: fs.increment(o.by || 1) });
+      }
+      await b.commit();
+    },
     push: (p, field, item, extra = {}) => fs.setDoc(fs.doc(db, p), { ...extra, [field]: fs.arrayUnion(item) }, { merge: true }),
     watchDoc: (p, cb) => fs.onSnapshot(fs.doc(db, p), (s) => cb(s.exists() ? s.data() : null), warn),
     watchCol: (c, cb, w) => fs.onSnapshot(q(c, w), (s) => cb(s.docs.map((d) => ({ id: d.id, ...d.data() }))), warn),
@@ -112,6 +121,14 @@ export function makeLocalStore() {
     update: async (p, d) => { const db = load(); if (!db[p]) throw new Error('not found ' + p); db[p] = { ...db[p], ...clone(d) }; save(db); changed(); },
     add: async (c, d) => { const k = id(); const db = load(); db[c + '/' + k] = clone(d); save(db); changed(); return k; },
     del: async (p) => { const db = load(); delete db[p]; save(db); changed(); },
+    batch: async (ops) => {
+      const db = load();
+      for (const o of ops) {
+        if (o.op === 'set') db[o.path] = clone(o.data);
+        if (o.op === 'inc') { const d = db[o.path] || {}; d[o.field] = (d[o.field] || 0) + (o.by || 1); db[o.path] = d; }
+      }
+      save(db); changed();
+    },
     push: async (p, field, item, extra = {}) => { const db = load(); const cur = db[p] || {}; db[p] = { ...cur, ...clone(extra), [field]: [...(cur[field] || []), clone(item)] }; save(db); changed(); },
     watchDoc: (p, cb) => {
       let last;
