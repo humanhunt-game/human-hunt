@@ -36,6 +36,7 @@ export async function makeFirebaseStore(cfg) {
       const b = fs.writeBatch(db);
       for (const o of ops) {
         if (o.op === 'set') b.set(fs.doc(db, o.path), o.data);
+        if (o.op === 'update') b.update(fs.doc(db, o.path), o.data);
         if (o.op === 'inc') b.update(fs.doc(db, o.path), { [o.field]: fs.increment(o.by || 1) });
       }
       await b.commit();
@@ -125,6 +126,7 @@ export function makeLocalStore() {
       const db = load();
       for (const o of ops) {
         if (o.op === 'set') db[o.path] = clone(o.data);
+        if (o.op === 'update') db[o.path] = { ...(db[o.path] || {}), ...clone(o.data) };
         if (o.op === 'inc') { const d = db[o.path] || {}; d[o.field] = (d[o.field] || 0) + (o.by || 1); db[o.path] = d; }
       }
       save(db); changed();

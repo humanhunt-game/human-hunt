@@ -613,6 +613,7 @@ function viewHunter(id, getE, box) {
   addSub(() => map.destroy());
   let pos = null, member = null, circles = [], smalls = [], myScans = [], fitted = false, lastScanAt = 0, lastTrail = 0;
   const seen = new Set();
+  let pending = 0; // 判定待ちのスキャン数（かけら欄に「…」を出す）
   const draw = () => {
     const e = getE(), now = store.now();
     $('#sb').innerHTML = statusBar(e, now);
@@ -630,7 +631,7 @@ function viewHunter(id, getE, box) {
     const cool = now - lastScanAt < RULES.scanCooldownSec * 1000 * (store.speed || 1);
     btn.disabled = !live || !pos || cool || (member && member.points < RULES.scanCost);
     btn.textContent = !live ? (phase(e, now) === 'before' ? '開始前' : '終了') : member && member.points < RULES.scanCost ? 'pt不足' : 'SCAN';
-    if (member) { $('#pt').textContent = member.points; $('#kk').textContent = `${member.kakera}/${RULES.kakeraNeed}`; $('#sc').textContent = member.scans; }
+    if (member) { $('#pt').textContent = member.points; $('#kk').textContent = `${member.kakera}/${RULES.kakeraNeed}${pending ? '…' : ''}`; $('#sc').textContent = member.scans; }
     // 足あと（あとで再生する用）
     if (live && pos && now - lastTrail > 30000) { lastTrail = now; store.push(`events/${id}/htrail/${store.uid}`, 'pts', { lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: now }, { uid: store.uid, name: me.name }); }
   };
@@ -652,6 +653,7 @@ function viewHunter(id, getE, box) {
     for (const s of v) {
       if (!s.result || seen.has(s.id)) continue;
       seen.add(s.id);
+      pending = Math.max(0, pending - 1);
       if (store.now() - (s.judgedAt || 0) > 20000 * (store.speed || 1)) continue;
       if (s.result === 'hit') toast('確保！', 'gold');
       else if (s.result === 'miss') toast('はずれ。かけら +1');
@@ -662,6 +664,8 @@ function viewHunter(id, getE, box) {
   $('#scan').onclick = async () => {
     if (!pos) return;
     lastScanAt = store.now();
+    draw();
+    pending++;
     draw();
     await store.add(`events/${id}/scans`, { uid: store.uid, name: me.name, lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: store.now(), result: null });
     toast('スキャン中…');
@@ -830,18 +834,29 @@ function makeReferee(id, getE, getPos) {
     const d = dist(pos, s);
     const hit = d <= e.captureR;
     m.points -= RULES.scanCost; m.scans = (m.scans || 0) + 1; if (!hit) m.kakera = (m.kakera || 0) + 1;
-    await store.update(`events/${id}/members/${s.uid}`, { points: m.points, scans: m.scans, kakera: m.kakera });
-    await store.set(`events/${id}/scanlog/${s.id}`, { uid: s.uid, name: s.name, lat: s.lat, lng: s.lng, dist: Math.round(d), accH: s.acc ?? null, accT: pos.acc ?? null, t: now, hit });
-    await store.update(ref, { result: hit ? 'hit' : 'miss', judgedAt: now });
-    if (hit) await store.update(`events/${id}`, { status: 'captured', winner: s.uid, winnerName: s.name, endedAt: now });
+    // 判定の結果（かけら・ポイント・記録・確保）を1回の書き込みでまとめて送る（ハンターへの反映が速くなる）
+    const ops = [
+      { op: 'update', path: `events/${id}/members/${s.uid}`, data: { points: m.points, scans: m.scans, kakera: m.kakera } },
+      { op: 'update', path: ref, data: { result: hit ? 'hit' : 'miss', judgedAt: now } },
+      { op: 'set', path: `events/${id}/scanlog/${s.id}`, data: { uid: s.uid, name: s.name, lat: s.lat, lng: s.lng, dist: Math.round(d), accH: s.acc ?? null, accT: pos.acc ?? null, t: now, hit } },
+    ];
+    if (hit) ops.push({ op: 'update', path: `events/${id}`, data: { status: 'captured', winner: s.uid, winnerName: s.name, endedAt: now } });
+    await store.batch(ops);
   };
   const judgeAll = async () => {
     if (!getPos()) return;
+    // 届いたスキャンは待たずに次々判定する（同じハンターの連続スキャンだけは順番に）
+    const byUser = {};
     for (const s of scans) {
       if (s.result != null || processed.has(s.id)) continue;
       processed.add(s.id);
-      try { await judge(s); } catch (err) { console.warn(err); processed.delete(s.id); }
+      (byUser[s.uid] = byUser[s.uid] || []).push(s);
     }
+    await Promise.all(Object.values(byUser).map(async (list) => {
+      for (const s of list.sort((x, y) => x.t - y.t)) {
+        try { await judge(s); } catch (err) { console.warn(err); processed.delete(s.id); }
+      }
+    }));
   };
   subs.push(store.watchCol(`events/${id}/members`, (v) => {
     // 自分で減らした値が古いデータで戻らないよう、届いた最新を採用
