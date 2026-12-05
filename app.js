@@ -1,0 +1,734 @@
+import { CONFIG, RULES } from './config.js';
+import { makeFirebaseStore, makeLocalStore } from './store.js';
+import { createMap, DEFAULT } from './map.js';
+
+// ---------- 小道具 ----------
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const R = 6371000;
+const rad = (d) => (d * Math.PI) / 180;
+export function dist(a, b) {
+  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+function offset(lat, lng, dx, dy) {
+  return { lat: lat + dy / 111320, lng: lng + dx / (111320 * Math.cos(rad(lat))) };
+}
+// 中心を (lat,lng) から最大 maxD m ずらした点。円の半径 > maxD なら元の点は必ず円の中に入る
+function jitter(lat, lng, maxD) {
+  const a = Math.random() * 2 * Math.PI, d = maxD * Math.sqrt(Math.random());
+  return offset(lat, lng, Math.cos(a) * d, Math.sin(a) * d);
+}
+export function makeRounds(start, durMin, firstMin, r0) {
+  const end = start + durMin * 60000;
+  const out = [];
+  let t = start + firstMin * 60000, r = r0, gap = Math.max(5, (durMin - firstMin) * 0.25);
+  while (t < end && out.length < 40) {
+    out.push({ t, r: Math.round(r) });
+    r = Math.max(60, r * 0.72);
+    t += gap * 60000;
+    gap = Math.max(5, gap * 0.8);
+  }
+  return out;
+}
+const pad = (n) => String(n).padStart(2, '0');
+const hm = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const clock = (t) => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+function left(ms) {
+  if (ms <= 0) return '0:00';
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  return h ? `${h}:${pad(m)}:${pad(ss)}` : `${m}:${pad(ss)}`;
+}
+function toast(msg, kind = '') {
+  const t = document.createElement('div');
+  t.className = 'toast ' + kind;
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.classList.add('out'), 2600);
+  setTimeout(() => t.remove(), 3200);
+}
+function phase(e, now) {
+  if (!e) return 'none';
+  if (e.status === 'captured') return 'captured';
+  if (e.status === 'escaped' || now >= e.end) return 'escaped';
+  if (now < e.start) return 'before';
+  return 'live';
+}
+
+// ---------- 起動 ----------
+let store;
+let me = { name: '' };
+const app = $('#app');
+
+async function boot() {
+  const demoForced = new URLSearchParams(location.search).get('demo') === '1';
+  const hasFb = CONFIG.firebase && CONFIG.firebase.apiKey;
+  if (!hasFb && !demoForced && !window.HH_NO_LEAFLET) return viewSetup();
+  try {
+    store = hasFb && !demoForced ? await makeFirebaseStore(CONFIG.firebase) : makeLocalStore();
+  } catch (e) {
+    console.warn(e);
+    app.innerHTML = `<div class="pad"><h2>サーバーにつながりませんでした</h2><p class="muted">${esc(e.message)}</p><p><a class="btn" href="?demo=1">デモモードで開く</a></p></div>`;
+    return;
+  }
+  window.HH = { store };
+  const u = await store.get(`users/${store.uid}`);
+  me = u || { name: '' };
+  document.addEventListener('click', (ev) => {
+    const a = ev.target.closest('a[href^="#/"]');
+    if (!a) return;
+    ev.preventDefault();
+    go(a.getAttribute('href'));
+  });
+  if (store.mode === 'demo') startDemoReferees();
+  route();
+}
+let curRoute = '#/';
+function go(h) { curRoute = h; route(); }
+
+// ---------- 公開直後の設定画面 ----------
+async function viewSetup() {
+  let rules = '';
+  try { rules = await (await fetch('firestore.rules')).text(); } catch (e) {}
+  app.innerHTML = `<div class="pad form">
+    <p class="logo big">HUMAN <b>HUNT</b></p>
+    <h2>あと少しで公開できます</h2>
+    <p class="small">このページは公開できています。Firebase（みんなのデータを置く場所）とつなぐと、みんなで遊べるようになります。手順は README_setup.txt を見てください。</p>
+    <div class="card"><h3>1. Firestore のルール</h3><p class="small">Firebase の「Firestore Database」→「ルール」に、これを全部貼り付けて「公開」。</p>
+      <textarea id="rl" class="code" readonly>${esc(rules || 'firestore.rules が読めませんでした')}</textarea><button class="btn" id="crl">ルールをコピー</button></div>
+    <div class="card"><h3>2. config.js を作る</h3><p class="small">Firebase の「プロジェクトの設定」→ ウェブアプリの <b>firebaseConfig</b> の部分をまるごとここに貼り付けてください。</p>
+      <textarea id="fc" class="code" placeholder="const firebaseConfig = { apiKey: ... };"></textarea>
+      <button class="btn red" id="mk">config.js の中身を作る</button>
+      <div id="out" hidden><p class="small">GitHub で config.js を開き、鉛筆マークで編集 → 中身を全部消してこれを貼り付け →「Commit changes」。</p><textarea id="cj" class="code" readonly></textarea><button class="btn" id="ccj">config.js の中身をコピー</button></div></div>
+    <p><a class="btn ghost" href="?demo=1">デモモードで試す</a></p></div>`;
+  $('#crl').onclick = () => copyText($('#rl').value, $('#rl'));
+  $('#mk').onclick = () => {
+    const src = $('#fc').value;
+    const cfg = {};
+    for (const k of ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId']) {
+      const m = src.match(new RegExp(k + '\\s*:\\s*["\']([^"\']+)["\']'));
+      if (m) cfg[k] = m[1];
+    }
+    if (!cfg.apiKey || !cfg.projectId || !cfg.appId) return toast('apiKey・projectId・appId が見つかりません。firebaseConfig をまるごと貼ってください', 'bad');
+    $('#cj').value = `// HUMAN HUNT プロトタイプ設定\nexport const CONFIG = {\n  firebase: ${JSON.stringify(cfg, null, 4).replace(/\n}/, '\n  }')},\n};\n\nexport const RULES = ${JSON.stringify(RULES, null, 2)};\n`;
+    $('#out').hidden = false;
+  };
+  $('#ccj').onclick = () => copyText($('#cj').value, $('#cj'));
+}
+
+// ---------- 画面の切り替え ----------
+let cleanup = [];
+function reset() { cleanup.forEach((f) => { try { f(); } catch (e) {} }); cleanup = []; }
+function route() {
+  reset();
+  window.scrollTo(0, 0);
+  if (!me.name || !me.handle) return viewName();
+  const h = curRoute.replace(/^#/, '');
+  if (h === '/new') return viewNew();
+  const pu = h.match(/^\/u\/([a-z0-9_]+)/);
+  if (pu) return viewProfile(pu[1]);
+  const m = h.match(/^\/e\/([\w-]+)/);
+  if (m) return viewEvent(m[1]);
+  return viewHome();
+}
+
+function topbar(back) {
+  const demo = store.mode === 'demo'
+    ? `<button class="chip" id="who">人を切替</button>` : '';
+  setTimeout(() => { const w = $('#who'); if (w) w.onclick = switcher; }, 0);
+  return `<header class="top">${back ? '<a class="back" href="#/">‹</a>' : ''}<a href="#/" class="logo">HUMAN <b>HUNT</b></a><span class="sp"></span>${demo}<a class="me" href="#/u/${esc(me.handle || '')}">${esc(me.name)}</a></header>`;
+}
+
+// ---------- アカウント（ニックネームとユーザーID） ----------
+const HANDLE_RE = /^[a-z0-9_]{3,15}$/;
+function viewName() {
+  app.innerHTML = `<div class="pad center">
+    <p class="logo big">HUMAN <b>HUNT</b></p>
+    <p class="muted">テスト版${store.mode === 'demo' ? '（デモモード：この端末の中だけで動きます）' : ''}</p>
+    <label class="f">ニックネーム<input id="nm" maxlength="20" placeholder="例：かい" autocomplete="off" value="${esc(me.name || '')}"></label>
+    <label class="f">ユーザーID（あとから変えられません）<span class="idin"><span>@</span><input id="hd" maxlength="15" placeholder="kai_hunt" autocomplete="off" autocapitalize="off" spellcheck="false"></span></label>
+    <p class="muted small" id="hdmsg">半角の英小文字・数字・_ で3〜15文字。ほかの人はこのIDであなたを探してフォローできます。</p>
+    <button class="btn red wide" id="go">はじめる</button></div>`;
+  const hd = $('#hd');
+  hd.oninput = () => { hd.value = hd.value.toLowerCase().replace(/[^a-z0-9_]/g, ''); };
+  $('#go').onclick = async () => {
+    const name = $('#nm').value.trim();
+    const handle = hd.value.trim();
+    if (!name) return toast('ニックネームを入れてください');
+    if (!HANDLE_RE.test(handle)) return toast('IDは英小文字・数字・_ で3〜15文字です', 'bad');
+    $('#go').disabled = true;
+    try {
+      const taken = await store.get(`handles/${handle}`);
+      if (taken && taken.uid !== store.uid) { $('#go').disabled = false; return toast(`@${handle} はもう使われています`, 'bad'); }
+      if (!taken) await store.set(`handles/${handle}`, { uid: store.uid, t: store.now() });
+      me = { name, handle, createdAt: me.createdAt || store.now() };
+      await store.set(`users/${store.uid}`, me);
+      route();
+    } catch (err) {
+      console.warn(err);
+      $('#go').disabled = false;
+      toast(`@${handle} は使えませんでした。別のIDにしてください`, 'bad');
+    }
+  };
+}
+
+// ---------- プロフィール（IDで開く） ----------
+function viewProfile(handle) {
+  app.innerHTML = `${topbar(true)}<div class="pad" id="pf"><p class="muted">読み込み中…</p></div>`;
+  (async () => {
+    const h = await store.get(`handles/${handle}`);
+    if (!h) { $('#pf').innerHTML = `<p>@${esc(handle)} は見つかりませんでした。</p>`; return; }
+    const uid = h.uid, mine = uid === store.uid;
+    let user = null, followers = [], following = [], amFollowing = false, events = [];
+    const draw = () => {
+      if (!user) return;
+      const now = store.now();
+      const evs = events.filter((e) => e.owner === uid).sort((x, y) => y.start - x.start);
+      $('#pf').innerHTML = `<div class="prof">
+        <div class="av">${esc((user.name || '?').slice(0, 1))}</div>
+        <div><h2>${esc(user.name)}</h2><p class="muted">@${esc(user.handle)}</p></div></div>
+        <div class="stats two"><div><span class="muted small">フォロワー</span><b>${followers.length}</b></div><div><span class="muted small">フォロー中</span><b>${following.length}</b></div></div>
+        ${mine
+          ? `<div class="card"><h3>あなたのID</h3><p class="small">このIDを友だちに教えると、検索してフォローしてもらえます。</p><div class="row"><input id="myid" readonly value="@${esc(user.handle)}"><button class="btn" id="cp">コピー</button></div></div>`
+          : `<button class="btn ${amFollowing ? '' : 'red'} wide" id="fb">${amFollowing ? 'フォロー中（タップで解除）' : 'フォローする'}</button>`}
+        <div class="card"><h3>手配書</h3>${evs.length ? evs.map((e) => `<p><a class="lk" href="#/e/${esc(e.id)}">${esc(e.title)}</a> <span class="muted small">${hm(e.start)}・${{ live: '開催中', before: '開始前', captured: '確保された', escaped: '逃げ切った' }[phase(e, now)]}</span></p>`).join('') : '<p class="muted small">まだありません</p>'}</div>`;
+      const fb = $('#fb');
+      if (fb) fb.onclick = async () => { fb.disabled = true; if (amFollowing) await unfollow(uid); else await follow(uid); };
+      const cp = $('#cp');
+      if (cp) cp.onclick = () => copyText('@' + user.handle, $('#myid'));
+    };
+    cleanup.push(store.watchDoc(`users/${uid}`, (v) => { user = v; draw(); }));
+    cleanup.push(store.watchCol('follows', (v) => { followers = v; amFollowing = v.some((f) => f.follower === store.uid); draw(); }, ['target', '==', uid]));
+    cleanup.push(store.watchCol('follows', (v) => { following = v; draw(); }, ['follower', '==', uid]));
+    cleanup.push(store.watchCol('events', (v) => { events = v; draw(); }, ['owner', '==', uid]));
+  })();
+}
+function copyText(text, input) {
+  try { navigator.clipboard.writeText(text).then(() => toast('コピーしました'), () => { input && input.select(); toast('選択したのでコピーしてください'); }); }
+  catch (e) { input && input.select(); toast('選択したのでコピーしてください'); }
+}
+
+// ---------- ホーム：手配書の一覧 ----------
+function viewHome() {
+  let events = [], follows = [], joins = [], tab = 'follow';
+  try { tab = sessionStorage.getItem('hh_tab') || 'follow'; } catch (e) {}
+  app.innerHTML = `${topbar()}
+    <form class="search" id="sf"><span>@</span><input id="sq" placeholder="ユーザーIDで探す" autocapitalize="off" spellcheck="false"><button class="btn sm">探す</button></form>
+    <div class="tabs"><button data-t="follow">フォロー中</button><button data-t="all">みんなの手配書</button></div>
+    <div id="list" class="list"></div>
+    <a class="fab" href="#/new">＋ ターゲットとして開催</a>
+    ${store.mode === 'demo' ? '<p class="pad muted small">デモモード：右上の「人を切替」で、ターゲットとハンターを1台で行き来できます。<button class="link" id="reset">デモのデータを消す</button></p>' : ''}`;
+  const draw = () => {
+    document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.t === tab));
+    const now = store.now();
+    const following = new Set(follows.map((f) => f.target));
+    const joined = new Set(joins.map((j) => j.id));
+    let list = events.filter((e) => tab === 'all' || following.has(e.owner) || e.owner === store.uid);
+    const rank = (e) => ({ live: 0, before: 1, captured: 2, escaped: 2 }[phase(e, now)]);
+    list.sort((a, b) => rank(a) - rank(b) || (rank(a) === 2 ? b.start - a.start : a.start - b.start));
+    if (!list.length) {
+      $('#list').innerHTML = `<p class="pad muted">${tab === 'follow' ? 'フォロー中のターゲットの手配書はまだありません。「みんなの手配書」から探してみてください。' : 'まだ手配書がありません。右下から開催できます。'}</p>`;
+      return;
+    }
+    $('#list').innerHTML = list.map((e) => {
+      const p = phase(e, now);
+      const own = e.owner === store.uid, fol = following.has(e.owner), jo = joined.has(e.id);
+      const st = { live: `<span class="st live">開催中</span>`, before: `<span class="st">${hm(e.start)} 開始</span>`, captured: `<span class="st end">確保された</span>`, escaped: `<span class="st end">逃げ切った</span>` }[p];
+      let btn;
+      if (own) btn = `<a class="btn" href="#/e/${e.id}">開催者として開く</a>`;
+      else if (p === 'captured' || p === 'escaped') btn = `<a class="btn ghost" href="#/e/${e.id}">結果を見る</a>`;
+      else if (jo) btn = `<a class="btn red" href="#/e/${e.id}">開く</a>`;
+      else if (fol) btn = `<button class="btn red" data-join="${e.id}">参加する</button>`;
+      else btn = `<button class="btn red" data-join="${e.id}" data-follow="1">フォローして参加</button>`;
+      const fbtn = own ? '' : `<button class="fol ${fol ? 'on' : ''}" data-fol="${e.owner}">${fol ? 'フォロー中' : 'フォロー'}</button>`;
+      return `<div class="wanted">
+        <div class="wtop"><span class="w">WANTED</span>${st}</div>
+        <div class="wname"><b>${esc(e.ownerName)}</b>${fbtn}</div>
+        ${e.ownerHandle ? `<a class="muted small" href="#/u/${esc(e.ownerHandle)}">@${esc(e.ownerHandle)}</a>` : ''}
+        <p class="wtitle">${esc(e.title)}</p>
+        ${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
+        ${e.desc ? `<p class="small">${esc(e.desc)}</p>` : ''}
+        <p class="muted small">${hm(e.start)}〜${clock(e.end)}・確保の範囲 ${e.captureR}m</p>
+        <div class="row">${btn}</div></div>`;
+    }).join('');
+  };
+  cleanup.push(store.watchCol('events', (v) => { events = v; draw(); }));
+  cleanup.push(store.watchCol('follows', (v) => { follows = v; draw(); }, ['follower', '==', store.uid]));
+  $('#sf').onsubmit = (ev) => { ev.preventDefault(); const q = $('#sq').value.trim().toLowerCase().replace(/^@/, ''); if (q) go(`#/u/${q}`); };
+  cleanup.push(store.watchCol(`users/${store.uid}/joins`, (v) => { joins = v; draw(); }));
+  const iv = setInterval(draw, 15000); cleanup.push(() => clearInterval(iv));
+  document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => { tab = b.dataset.t; try { sessionStorage.setItem('hh_tab', tab); } catch (e) {} draw(); }));
+  $('#list').onclick = async (ev) => {
+    const f = ev.target.closest('[data-fol]');
+    if (f) {
+      const target = f.dataset.fol;
+      if (follows.some((x) => x.target === target)) return toast('フォロー中です');
+      await follow(target);
+      return toast('フォローしました');
+    }
+    const j = ev.target.closest('[data-join]');
+    if (j) {
+      const e = events.find((x) => x.id === j.dataset.join);
+      j.disabled = true;
+      if (j.dataset.follow) await follow(e.owner);
+      await join(e.id);
+      go(`#/e/${e.id}`);
+    }
+  };
+  const rs = $('#reset');
+  if (rs) rs.onclick = () => { store.reset(); me = { name: '' }; stopDemoReferees(); startDemoReferees(); go('#/'); };
+}
+async function follow(target) {
+  await store.set(`follows/${store.uid}_${target}`, { follower: store.uid, target, t: store.now() });
+}
+async function unfollow(target) {
+  await store.del(`follows/${store.uid}_${target}`);
+}
+async function join(eid) {
+  const m = await store.get(`events/${eid}/members/${store.uid}`);
+  if (!m) await store.set(`events/${eid}/members/${store.uid}`, { name: me.name, joinedAt: store.now(), points: RULES.startPoints, kakera: 0, scans: 0 });
+  await store.set(`users/${store.uid}/joins/${eid}`, { t: store.now() });
+}
+
+// ---------- 開催する ----------
+function viewNew() {
+  const d = new Date(store.now() + 10 * 60000);
+  const local = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  app.innerHTML = `${topbar(true)}<div class="pad form">
+    <h2>手配書をつくる</h2>
+    <label class="f">ひとこと<input id="title" maxlength="40" placeholder="例：渋谷のどこかにいます"></label>
+    <label class="f">懸賞（テストでは表示だけ）<input id="bounty" maxlength="20" placeholder="例：1万円"></label>
+    <label class="f">手配書に書くこと（開始前に出る）<textarea id="desc" maxlength="120" placeholder="例：今日は黒い服。駅の近くにはいません"></textarea></label>
+    <div class="grid2">
+      <label class="f">開始<input id="start" type="datetime-local" value="${local}"></label>
+      <label class="f">時間（分）<input id="dur" type="number" min="3" value="60"></label>
+      <label class="f">最初の○（開始の何分後）<input id="first" type="number" min="0" value="5"></label>
+      <label class="f">最初の○の半径（m）<input id="r0" type="number" min="50" value="600"></label>
+      <label class="f">確保の範囲（m）<input id="cap" type="number" min="${RULES.minCaptureM}" value="10"></label>
+    </div>
+    <p class="muted small">○は時間がたつほど小さく、出る間隔も短くなります。ヒントは開催中にターゲット画面から出せます。</p>
+    <button class="btn red wide" id="mk">開催する</button></div>`;
+  $('#mk').onclick = async () => {
+    const title = $('#title').value.trim() || 'どこかにいます';
+    const start = new Date($('#start').value).getTime();
+    const dur = Math.max(3, Number($('#dur').value) || 60);
+    const first = Math.max(0, Math.min(dur - 1, Number($('#first').value) || 0));
+    const r0 = Math.max(50, Number($('#r0').value) || 600);
+    const cap = Math.max(RULES.minCaptureM, Number($('#cap').value) || 10);
+    if (!start) return toast('開始時刻を入れてください');
+    const ev = {
+      owner: store.uid, ownerName: me.name, ownerHandle: me.handle, title, bounty: $('#bounty').value.trim(), desc: $('#desc').value.trim(),
+      start, end: start + dur * 60000, captureR: cap, rounds: makeRounds(start, dur, first, r0),
+      status: 'scheduled', createdAt: store.now(),
+    };
+    $('#mk').disabled = true;
+    const id = await store.add('events', ev);
+    go(`#/e/${id}`);
+  };
+}
+
+// ---------- 位置 ----------
+function startLocation(onPos, map) {
+  if (store.mode === 'demo') {
+    const uid = store.uid;
+    let p = demoPos[uid];
+    if (!p) { const j = jitter(DEFAULT[0], DEFAULT[1], 300); p = { ...j, acc: 5 }; }
+    const put = (q) => { p = { lat: q.lat, lng: q.lng, acc: 5, t: store.now() }; demoPos[uid] = p; store.set(`pos/${uid}`, p); onPos(p); };
+    put(p);
+    map.onTap((lat, lng) => put({ lat, lng }));
+    window.HH.setPos = (lat, lng) => put({ lat, lng });
+    return () => {};
+  }
+  if (!navigator.geolocation) { toast('この端末では位置情報が使えません', 'bad'); return () => {}; }
+  const id = navigator.geolocation.watchPosition(
+    (g) => onPos({ lat: g.coords.latitude, lng: g.coords.longitude, acc: Math.round(g.coords.accuracy), t: store.now() }),
+    (e) => toast('位置情報を許可してください（' + e.message + '）', 'bad'),
+    { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 },
+  );
+  return () => navigator.geolocation.clearWatch(id);
+}
+async function keepAwake() {
+  try { const l = await navigator.wakeLock.request('screen'); cleanup.push(() => l.release()); } catch (e) {}
+}
+
+// ---------- イベント画面 ----------
+function viewEvent(id) {
+  let shown = null;
+  app.innerHTML = `${topbar(true)}<div id="ev"><p class="pad muted">読み込み中…</p></div>`;
+  let ev = null, member = undefined;
+  const pick = () => {
+    if (!ev || member === undefined) return;
+    const now = store.now();
+    const p = phase(ev, now);
+    const role = ev.owner === store.uid ? 'target' : member ? 'hunter' : 'guest';
+    const kind = p === 'captured' || p === 'escaped' ? 'result' : role;
+    if (kind === shown) return;
+    shown = kind;
+    sub.forEach((f) => f()); sub = [];
+    const box = $('#ev');
+    if (kind === 'result') return viewResult(id, ev, box);
+    if (kind === 'target') return viewTarget(id, () => ev, box);
+    if (kind === 'hunter') return viewHunter(id, () => ev, box);
+    return viewGuest(id, ev, box);
+  };
+  let sub = [];
+  cleanup.push(() => sub.forEach((f) => f()));
+  cleanup.push(store.watchDoc(`events/${id}`, (v) => { ev = v ? { id, ...v } : null; if (!v) { $('#ev').innerHTML = '<p class="pad">見つかりません</p>'; return; } pick(); }));
+  cleanup.push(store.watchDoc(`events/${id}/members/${store.uid}`, (v) => { member = v; pick(); }));
+  const iv = setInterval(pick, 1000); cleanup.push(() => clearInterval(iv));
+  // 子の画面が登録する後片付け
+  window.HH.sub = (f) => sub.push(f);
+}
+const addSub = (f) => window.HH.sub(f);
+
+function rulesBox(e) {
+  return `<div class="card"><h3>ルール</h3><ol class="small">
+    <li>開始すると、ターゲットがいる場所を含む<b>○</b>が地図に出ます（最初は ${e.rounds[0] ? clock(e.rounds[0].t) : '-'}、全${e.rounds.length}回）</li>
+    <li>ターゲットは<b>ヒント</b>を好きなときに出します</li>
+    <li>似た人の近くで<b>スキャン</b>（1回 ${RULES.scanCost}pt・参加時に ${RULES.startPoints}pt）</li>
+    <li>${e.captureR}m 以内にターゲットがいれば<b>確保</b>。外れると<b>かけら</b>が1つ。${RULES.kakeraNeed}つで次の○と一緒に<b>小さい○</b>が届く</li>
+    <li>${clock(e.end)} まで逃げ切ればターゲットの勝ち</li></ol></div>`;
+}
+
+function viewGuest(id, e, box) {
+  box.innerHTML = `<div class="pad"><div class="wanted big">
+    <div class="wtop"><span class="w">WANTED</span></div>
+    <div class="wname"><b>${esc(e.ownerName)}</b></div>
+    <p class="wtitle">${esc(e.title)}</p>${e.bounty ? `<p class="bounty">懸賞 ${esc(e.bounty)}</p>` : ''}
+    ${e.desc ? `<p>${esc(e.desc)}</p>` : ''}<p class="muted small">${hm(e.start)}〜${clock(e.end)}</p>
+    <div class="row"><button class="btn red" id="jn">参加する</button></div></div>${rulesBox(e)}</div>`;
+  let following = false;
+  addSub(store.watchDoc(`follows/${store.uid}_${e.owner}`, (v) => { following = !!v; $('#jn').textContent = following ? '参加する' : 'フォローして参加'; }));
+  $('#jn').onclick = async () => { $('#jn').disabled = true; if (!following) await follow(e.owner); await join(id); };
+}
+
+function statusBar(e, now) {
+  const p = phase(e, now);
+  if (p === 'before') return `<b>開始まで ${left(e.start - now)}</b>`;
+  const next = e.rounds.find((r) => r.t > now);
+  return `<b>残り ${left(e.end - now)}</b>${next ? `<span>次の○まで ${left(next.t - now)}</span>` : '<span>最後の○が出ています</span>'}`;
+}
+function latestCircle(circles) {
+  return circles.filter((c) => !c.skip).sort((a, b) => b.k - a.k)[0] || null;
+}
+
+// ---- ハンター ----
+function viewHunter(id, getE, box) {
+  box.innerHTML = `<div class="live">
+    <div class="sbar" id="sb"></div>
+    <div class="mapwrap"><div id="map" class="map"></div>
+      <button class="scan" id="scan">SCAN</button>
+      <button class="loc" id="loc">◎</button></div>
+    <div class="panel">
+      <div class="stats"><div><span class="muted small">ポイント</span><b id="pt">-</b></div><div><span class="muted small">かけら</span><b id="kk">-</b></div><div><span class="muted small">スキャン</span><b id="sc">-</b></div></div>
+      ${store.mode === 'demo' ? '<p class="muted small">デモ：地図をタップすると自分がそこへ移動します</p>' : ''}
+      <div class="card"><h3>ヒント</h3><div id="hints" class="muted small">まだありません</div></div>
+      <div id="rules"></div>
+    </div></div>`;
+  const map = createMap($('#map'));
+  addSub(() => map.destroy());
+  let pos = null, member = null, circles = [], smalls = [], myScans = [], fitted = false, lastScanAt = 0, lastTrail = 0;
+  const seen = new Set();
+  const draw = () => {
+    const e = getE(), now = store.now();
+    $('#sb').innerHTML = statusBar(e, now);
+    const c = latestCircle(circles);
+    if (c) map.set('c', { type: 'circle', lat: c.lat, lng: c.lng, r: c.r, color: '#E8402A', dash: true }); else map.remove('c');
+    const s = smalls.sort((a, b) => b.k - a.k)[0];
+    if (s && c && s.k === c.k) map.set('s', { type: 'circle', lat: s.lat, lng: s.lng, r: s.r, color: '#F2C744', fill: 0.18 }); else map.remove('s');
+    if (pos) {
+      if (store.mode !== 'demo' && pos.acc) map.set('acc', { type: 'circle', lat: pos.lat, lng: pos.lng, r: pos.acc, color: '#3D8BFF', weight: 1, fill: 0.12 });
+      map.set('me', { type: 'point', lat: pos.lat, lng: pos.lng, color: '#3D8BFF', label: '自分' });
+    }
+    if (!fitted && c) { map.fit(); fitted = true; }
+    const live = phase(e, now) === 'live';
+    const btn = $('#scan');
+    const cool = now - lastScanAt < RULES.scanCooldownSec * 1000 * (store.speed || 1);
+    btn.disabled = !live || !pos || cool || (member && member.points < RULES.scanCost);
+    btn.textContent = !live ? (phase(e, now) === 'before' ? '開始前' : '終了') : member && member.points < RULES.scanCost ? 'pt不足' : 'SCAN';
+    if (member) { $('#pt').textContent = member.points; $('#kk').textContent = `${member.kakera}/${RULES.kakeraNeed}`; $('#sc').textContent = member.scans; }
+    // 足あと（あとで再生する用）
+    if (live && pos && now - lastTrail > 30000) { lastTrail = now; store.push(`events/${id}/htrail/${store.uid}`, 'pts', { lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: now }, { uid: store.uid, name: me.name }); }
+  };
+  $('#rules').innerHTML = rulesBox(getE());
+  let follow = true;
+  map.onUserPan(() => { follow = false; });
+  addSub(startLocation((p) => { const first = !pos; pos = p; if (first) map.center(p.lat, p.lng, true); else if (follow && store.mode !== 'demo') map.center(p.lat, p.lng); draw(); }, map));
+  addSub(store.watchDoc(`events/${id}/members/${store.uid}`, (v) => { member = v; draw(); }));
+  addSub(store.watchCol(`events/${id}/circles`, (v) => {
+    const had = circles.length; circles = v; if (v.length > had && had) { toast('新しい○が出ました'); fitted = false; } draw();
+  }));
+  addSub(store.watchCol(`events/${id}/small`, (v) => { const had = smalls.length; smalls = v; if (v.length > had) toast('かけらがたまって、小さい○が届きました', 'gold'); draw(); }, ['uid', '==', store.uid]));
+  addSub(store.watchCol(`events/${id}/hints`, (v) => {
+    v.sort((a, b) => b.t - a.t);
+    $('#hints').innerHTML = v.length ? v.map((h) => `<p><span class="muted">${clock(h.t)}</span> ${esc(h.text)}</p>`).join('') : 'まだありません';
+  }));
+  addSub(store.watchCol(`events/${id}/scans`, (v) => {
+    myScans = v;
+    for (const s of v) {
+      if (!s.result || seen.has(s.id)) continue;
+      seen.add(s.id);
+      if (store.now() - (s.judgedAt || 0) > 20000 * (store.speed || 1)) continue;
+      if (s.result === 'hit') toast('確保！', 'gold');
+      else if (s.result === 'miss') toast('はずれ。かけら +1');
+      else if (s.result === 'nopoints') toast('ポイントが足りません', 'bad');
+      else toast('スキャンできませんでした', 'bad');
+    }
+  }, ['uid', '==', store.uid]));
+  $('#scan').onclick = async () => {
+    if (!pos) return;
+    lastScanAt = store.now();
+    draw();
+    await store.add(`events/${id}/scans`, { uid: store.uid, name: me.name, lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: store.now(), result: null });
+    toast('スキャン中…');
+  };
+  $('#loc').onclick = () => { if (pos) { follow = true; map.center(pos.lat, pos.lng, true); } };
+  const iv = setInterval(draw, 1000); addSub(() => clearInterval(iv));
+  keepAwake();
+}
+
+// ---- ターゲット（判定もこの端末が行う） ----
+function viewTarget(id, getE, box) {
+  box.innerHTML = `<div class="live">
+    <div class="sbar" id="sb"></div>
+    <div class="mapwrap"><div id="map" class="map"></div><button class="loc" id="loc">◎</button></div>
+    <div class="panel">
+      <p class="warn small">${store.mode === 'demo' ? 'デモでは、○を出す・スキャンを判定する審判がこの端末の中で自動で動きます。' : 'この画面を開いたままにしてください。○を出す・スキャンを判定するのはこの端末です。'}</p>
+      <div class="stats"><div><span class="muted small">ハンター</span><b id="hn">0</b></div><div><span class="muted small">スキャン（10分）</span><b id="s10">0</b></div><div><span class="muted small">確保の範囲</span><b>${getE().captureR}m</b></div></div>
+      ${store.mode === 'demo' ? '<p class="muted small">デモ：地図をタップすると自分（ターゲット）がそこへ移動します</p>' : ''}
+      <div class="card"><h3>ヒントを出す</h3>
+        <div class="row"><input id="ht" maxlength="40" placeholder="例：赤いキャップ"><button class="btn red" id="hb">出す</button></div>
+        <p class="muted small">一度出したヒントは変えられません。</p><div id="hints" class="small"></div></div>
+      <div id="rules"></div>
+    </div></div>`;
+  const map = createMap($('#map'));
+  addSub(() => map.destroy());
+  let pos = null, members = {}, circles = [], scans = [], fitted = false;
+  if (store.mode !== 'demo') { const ref = makeReferee(id, getE, () => pos); addSub(ref.stop); }
+  if (store.mode === 'demo' && store.now() < getE().start) {
+    const b = document.createElement('button');
+    b.className = 'btn red wide'; b.textContent = '今すぐ始める（デモ用）';
+    b.onclick = () => { const e = getE(); const dur = (e.end - e.start) / 60000; const first = e.rounds[0] ? (e.rounds[0].t - e.start) / 60000 : 1; const s = store.now(); store.update(`events/${id}`, { start: s, end: s + dur * 60000, rounds: makeRounds(s, dur, Math.min(first, 1), e.rounds[0] ? e.rounds[0].r : 600) }); b.remove(); };
+    $('.panel').prepend(b);
+  }
+  const draw = () => {
+    const e = getE(), now = store.now();
+    $('#sb').innerHTML = statusBar(e, now) + '<span class="you">あなたはターゲット</span>';
+    const c = latestCircle(circles);
+    if (c) map.set('c', { type: 'circle', lat: c.lat, lng: c.lng, r: c.r, color: '#E8402A', dash: true }); else map.remove('c');
+    if (pos) {
+      if (store.mode !== 'demo' && pos.acc) map.set('acc', { type: 'circle', lat: pos.lat, lng: pos.lng, r: pos.acc, color: '#FF6A4D', weight: 1, fill: 0.12 });
+      map.set('me', { type: 'point', lat: pos.lat, lng: pos.lng, color: '#E8402A', size: 10, label: '自分' });
+    }
+    if (!fitted && c) { map.fit(); fitted = true; }
+    $('#hn').textContent = Object.keys(members).length;
+    $('#s10').textContent = scans.filter((s) => now - s.t < 600000).length;
+  };
+  $('#rules').innerHTML = rulesBox(getE());
+  let follow = true;
+  map.onUserPan(() => { follow = false; });
+  addSub(startLocation((p) => { const first = !pos; pos = p; if (first) map.center(p.lat, p.lng, true); else if (follow && store.mode !== 'demo') map.center(p.lat, p.lng); draw(); }, map));
+  addSub(store.watchCol(`events/${id}/members`, (v) => { members = {}; v.forEach((m) => (members[m.id] = m)); draw(); }));
+  addSub(store.watchCol(`events/${id}/circles`, (v) => { circles = v; draw(); }));
+  addSub(store.watchCol(`events/${id}/scans`, (v) => { scans = v; draw(); }));
+  addSub(store.watchCol(`events/${id}/hints`, (v) => {
+    v.sort((a, b) => b.t - a.t);
+    $('#hints').innerHTML = v.map((h) => `<p><span class="muted">${clock(h.t)}</span> ${esc(h.text)}</p>`).join('');
+  }));
+  $('#hb').onclick = async () => {
+    const text = $('#ht').value.trim();
+    if (!text) return;
+    $('#hb').disabled = true;
+    await store.add(`events/${id}/hints`, { text, t: store.now() });
+    $('#ht').value = ''; $('#hb').disabled = false;
+    toast('ヒントを出しました');
+  };
+  $('#loc').onclick = () => { if (pos) { follow = true; map.center(pos.lat, pos.lng, true); } };
+  const iv = setInterval(draw, 1000); addSub(() => clearInterval(iv));
+  keepAwake();
+}
+
+
+// ---------- 審判（○を出す・スキャンを判定する） ----------
+// 本番テスト版ではターゲットの端末で動く。デモでは全イベント分をこの端末で動かす。
+function makeReferee(id, getE, getPos) {
+  let members = {}, circles = [], scans = [], lastTrail = 0;
+  const processed = new Set(), issuing = new Set(), subs = [];
+  const tick = async () => {
+    const e = getE(), now = store.now();
+    const pos = getPos();
+    if (!pos || e.status !== 'scheduled') return;
+    if (now >= e.end) { await store.update(`events/${id}`, { status: 'escaped', endedAt: e.end }); return; }
+    if (now < e.start) return;
+    if (now - lastTrail > 30000) { lastTrail = now; store.push(`events/${id}/trail/main`, 'pts', { lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: now }); }
+    // 出す時刻を過ぎた○のうち、最新の1つだけを出す（端末が止まっていた間の分はまとめない）
+    let k = -1;
+    e.rounds.forEach((r, i) => { if (r.t <= now) k = i; });
+    if (k < 0 || issuing.has(k) || circles.some((c) => c.k === k)) return;
+    issuing.add(k);
+    const r = e.rounds[k];
+    const cc = jitter(pos.lat, pos.lng, r.r * 0.7);
+    await store.set(`events/${id}/circles/r${k}`, { k, t: now, lat: cc.lat, lng: cc.lng, r: r.r });
+    await store.push(`events/${id}/trail/main`, 'pts', { lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: now, round: k });
+    const sr = Math.max(30, Math.round(r.r * 0.35));
+    for (const [uid, m] of Object.entries(members)) {
+      if ((m.kakera || 0) < RULES.kakeraNeed) continue;
+      const sc = jitter(pos.lat, pos.lng, sr * 0.7);
+      await store.set(`events/${id}/small/r${k}_${uid}`, { uid, k, t: now, lat: sc.lat, lng: sc.lng, r: sr });
+      m.kakera -= RULES.kakeraNeed;
+      await store.update(`events/${id}/members/${uid}`, { kakera: m.kakera });
+    }
+  };
+  const judge = async (s) => {
+    const e = getE(), now = store.now();
+    const ref = `events/${id}/scans/${s.id}`;
+    if (e.status !== 'scheduled' || now >= e.end) return store.update(ref, { result: 'ended', judgedAt: now });
+    if (now < e.start) return store.update(ref, { result: 'early', judgedAt: now });
+    const m = members[s.uid];
+    if (!m) return store.update(ref, { result: 'notmember', judgedAt: now });
+    if (m.points < RULES.scanCost) return store.update(ref, { result: 'nopoints', judgedAt: now });
+    const pos = getPos();
+    const d = dist(pos, s);
+    const hit = d <= e.captureR;
+    m.points -= RULES.scanCost; m.scans = (m.scans || 0) + 1; if (!hit) m.kakera = (m.kakera || 0) + 1;
+    await store.update(`events/${id}/members/${s.uid}`, { points: m.points, scans: m.scans, kakera: m.kakera });
+    await store.set(`events/${id}/scanlog/${s.id}`, { uid: s.uid, name: s.name, lat: s.lat, lng: s.lng, dist: Math.round(d), accH: s.acc ?? null, accT: pos.acc ?? null, t: now, hit });
+    await store.update(ref, { result: hit ? 'hit' : 'miss', judgedAt: now });
+    if (hit) await store.update(`events/${id}`, { status: 'captured', winner: s.uid, winnerName: s.name, endedAt: now });
+  };
+  const judgeAll = async () => {
+    if (!getPos()) return;
+    for (const s of scans) {
+      if (s.result != null || processed.has(s.id)) continue;
+      processed.add(s.id);
+      try { await judge(s); } catch (err) { console.warn(err); processed.delete(s.id); }
+    }
+  };
+  subs.push(store.watchCol(`events/${id}/members`, (v) => {
+    // 自分で減らした値が古いデータで戻らないよう、届いた最新を採用
+    const next = {};
+    v.forEach((m) => (next[m.id] = { ...m }));
+    members = next;
+  }));
+  subs.push(store.watchCol(`events/${id}/circles`, (v) => { circles = v; }));
+  subs.push(store.watchCol(`events/${id}/scans`, (v) => { scans = v; judgeAll(); }));
+  const iv = setInterval(() => { tick(); judgeAll(); }, 1000);
+  return { stop: () => { clearInterval(iv); subs.forEach((f) => f()); } };
+}
+
+// ---------- デモ：人の切り替えと、裏で動く審判 ----------
+const demoPos = {};
+let demoStops = [];
+function startDemoReferees() {
+  const refs = new Map();
+  let events = {};
+  demoStops.push(store.watchCol('pos', (v) => v.forEach((p) => (demoPos[p.id] = p))));
+  demoStops.push(store.watchCol('events', (v) => {
+    events = {};
+    v.forEach((e) => (events[e.id] = e));
+    for (const e of v) {
+      if (e.status === 'scheduled' && !refs.has(e.id)) {
+        refs.set(e.id, makeReferee(e.id, () => ({ id: e.id, ...events[e.id] }), () => demoPos[events[e.id].owner] || null));
+      }
+      if (e.status !== 'scheduled' && refs.has(e.id)) { refs.get(e.id).stop(); refs.delete(e.id); }
+    }
+  }));
+  demoStops.push(() => { refs.forEach((r) => r.stop()); refs.clear(); });
+}
+function stopDemoReferees() { demoStops.forEach((f) => f()); demoStops = []; }
+
+async function switcher() {
+  const users = [];
+  const off = store.watchCol('users', (v) => { users.splice(0, users.length, ...v); draw(); });
+  const sh = document.createElement('div');
+  sh.className = 'sheet';
+  const close = () => { off(); sh.remove(); };
+  const draw = () => {
+    sh.innerHTML = `<div class="sheetbox"><h3>だれとして操作しますか</h3>
+      ${users.map((u) => `<button class="btn wide ${u.id === store.uid ? 'red' : ''}" data-u="${esc(u.id)}">${esc(u.name)}${u.id === store.uid ? '（いま）' : ''}</button>`).join('')}
+      <button class="btn ghost wide" data-u="__new">＋ 新しい人を追加</button>
+      <button class="link" data-x="1">閉じる</button></div>`;
+  };
+  draw();
+  sh.onclick = async (ev) => {
+    if (ev.target === sh || ev.target.closest('[data-x]')) return close();
+    const b = ev.target.closest('[data-u]');
+    if (!b) return;
+    close();
+    if (b.dataset.u === '__new') store.setUid('u' + Math.random().toString(36).slice(2, 9));
+    else store.setUid(b.dataset.u);
+    me = (await store.get(`users/${store.uid}`)) || { name: '' };
+    route();
+  };
+  document.body.appendChild(sh);
+}
+
+// ---- 結果と神の視点 ----
+function viewResult(id, e, box) {
+  const end = e.endedAt || e.end;
+  const title = e.status === 'captured'
+    ? `<h2 class="res red">確保！</h2><p><b>${esc(e.winnerName)}</b> さんが ${esc(e.ownerName)} さんを見つけました</p>`
+    : `<h2 class="res">逃げ切り</h2><p>${esc(e.ownerName)} さんが最後まで見つかりませんでした</p>`;
+  box.innerHTML = `<div class="pad">${title}
+    <div class="card"><h3>神の視点（再生）</h3><div id="map" class="map rmap"></div>
+      <input type="range" id="tt" min="0" max="1000" value="1000" class="wide"><div class="row small"><span id="tl" class="muted"></span><span class="sp"></span><button class="btn ghost sm" id="play">▶ 再生</button></div>
+      <p class="muted small">赤＝ターゲット、青＝ハンター、黄＝その時刻のスキャン</p></div>
+    <div class="card"><h3>スキャン回数ランキング</h3><div id="rank" class="small"></div><p class="muted small">本番では、逃げ切り時の分配に使う予定の順位です。</p></div>
+    <div class="card"><h3>位置の精度（テスト用）</h3><div id="gps" class="small"></div></div></div>`;
+  const map = createMap($('#map'));
+  addSub(() => map.destroy());
+  let trail = [], htrail = [], scans = [], circles = [], members = [], logs = [];
+  const T = () => e.start + ((end - e.start) * Number($('#tt').value)) / 1000;
+  const lastBefore = (arr, t) => { let r = null; for (const p of arr) if (p.t <= t && (!r || p.t > r.t)) r = p; return r; };
+  const draw = () => {
+    const t = T();
+    $('#tl').textContent = clock(t);
+    map.clear();
+    const c = circles.filter((x) => x.t <= t).sort((a, b) => b.k - a.k)[0];
+    if (c) map.set('c', { type: 'circle', lat: c.lat, lng: c.lng, r: c.r, color: '#E8402A', dash: true });
+    const tr = trail.filter((p) => p.t <= t).sort((a, b) => a.t - b.t);
+    if (tr.length > 1) map.set('tl', { type: 'line', pts: tr.map((p) => [p.lat, p.lng]), color: '#E8402A' });
+    const byU = {};
+    htrail.forEach((d) => (byU[d.uid || d.id] = (d.pts || []).map((p) => ({ ...p, name: d.name }))));
+    for (const [uid, arr] of Object.entries(byU)) {
+      const pts = arr.filter((p) => p.t <= t).sort((a, b) => a.t - b.t);
+      if (pts.length > 1) map.set('hl' + uid, { type: 'line', pts: pts.map((p) => [p.lat, p.lng]), color: '#3D8BFF', weight: 2, opacity: 0.5 });
+      const lp = pts[pts.length - 1];
+      if (lp) map.set('hp' + uid, { type: 'point', lat: lp.lat, lng: lp.lng, color: '#3D8BFF', size: 6, label: lp.name });
+    }
+    const win = (end - e.start) / 40;
+    scans.filter((s) => s.t <= t && s.t > t - win).forEach((s) => s.lat != null && map.set('s' + s.id, { type: 'point', lat: s.lat, lng: s.lng, color: s.hit ? '#FFFFFF' : '#F2C744', size: 5 }));
+    const tp = lastBefore(trail, t);
+    if (tp) map.set('tp', { type: 'point', lat: tp.lat, lng: tp.lng, color: '#E8402A', size: 10, label: e.ownerName });
+  };
+  let touched = false;
+  const refresh = () => { draw(); if (!touched) map.fit(); };
+  // 終了後の再生は、まとめたデータだけを読む（人数が増えても読み取り回数が増えにくい）
+  addSub(store.watchDoc(`events/${id}/trail/main`, (v) => { trail = (v && v.pts) || []; refresh(); }));
+  addSub(store.watchCol(`events/${id}/htrail`, (v) => { htrail = v; refresh(); }));
+  addSub(store.watchCol(`events/${id}/circles`, (v) => { circles = v; refresh(); }));
+  addSub(store.watchCol(`events/${id}/members`, (v) => {
+    members = v.sort((a, b) => (b.scans || 0) - (a.scans || 0));
+    $('#rank').innerHTML = members.length ? `<table><tr><th>順位</th><th>名前</th><th>スキャン</th><th>かけら</th></tr>${members.map((m, i) => `<tr><td>${i + 1}</td><td>${esc(m.name)}</td><td>${m.scans || 0}</td><td>${m.kakera || 0}</td></tr>`).join('')}</table>` : '<p class="muted">参加者はいませんでした</p>';
+  }));
+  addSub(store.watchCol(`events/${id}/scanlog`, (v) => {
+    logs = v; scans = v; refresh();
+    if (!v.length) { $('#gps').innerHTML = '<p class="muted">スキャンはありませんでした</p>'; return; }
+    const avg = (a) => { const x = a.filter((n) => n != null); return x.length ? Math.round(x.reduce((s, n) => s + n, 0) / x.length) : '-'; };
+    const near = [...v].sort((a, b) => a.dist - b.dist).slice(0, 8);
+    $('#gps').innerHTML = `<p>スキャン ${v.length}回／ハンター側の誤差の平均 <b>${avg(v.map((l) => l.accH))}m</b>／ターゲット側 <b>${avg(v.map((l) => l.accT))}m</b>（端末の自己申告）</p>
+      <table><tr><th>名前</th><th>距離</th><th>ハンター誤差</th><th>判定</th></tr>${near.map((l) => `<tr><td>${esc(l.name)}</td><td>${l.dist}m</td><td>${l.accH ?? '-'}m</td><td>${l.hit ? '確保' : '外れ'}</td></tr>`).join('')}</table>
+      <p class="muted small">近かったスキャン上位。距離が確保の範囲（${e.captureR}m）に近いのに外れたものが多ければ、GPSの誤差が判定に効いています。</p>`;
+  }));
+  $('#tt').oninput = () => { touched = true; draw(); };
+  let timer = null;
+  $('#play').onclick = () => {
+    if (timer) { clearInterval(timer); timer = null; $('#play').textContent = '▶ 再生'; return; }
+    touched = true; $('#tt').value = 0; $('#play').textContent = '■ 停止';
+    timer = setInterval(() => { const v = Number($('#tt').value) + 5; $('#tt').value = Math.min(1000, v); draw(); if (v >= 1000) { clearInterval(timer); timer = null; $('#play').textContent = '▶ 再生'; } }, 60);
+  };
+  addSub(() => timer && clearInterval(timer));
+}
+
+boot();

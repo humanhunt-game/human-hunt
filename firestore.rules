@@ -1,0 +1,105 @@
+rules_version = '2';
+// HUMAN HUNT テスト版のセキュリティルール
+// 守っていること：
+//  - ターゲットの本当の位置（trail）は、終了するまでターゲット本人にしか読めない
+//  - ハンターの位置（htrail）も、終了するまで本人にしか読めない
+//  - ポイント・かけら・判定は、ターゲットの端末だけが書き換えられる（ハンターは自分で増やせない）
+//  - 参加するには、そのターゲットをフォローしている必要がある
+//  - ヒントは一度出したら変えられない
+//  - ユーザーIDは早い者勝ちで重複しない
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function ev(eid) { return get(/databases/$(database)/documents/events/$(eid)).data; }
+    function isOwner(eid) { return signedIn() && ev(eid).owner == me(); }
+    function ended(eid) { return ev(eid).status != 'scheduled' || request.time.toMillis() > ev(eid).end; }
+    function isMember(eid) { return signedIn() && exists(/databases/$(database)/documents/events/$(eid)/members/$(me())); }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow write: if signedIn() && me() == uid;
+      match /joins/{eid} {
+        allow read, write: if signedIn() && me() == uid;
+      }
+    }
+
+    // ユーザーID（@の後ろ）。早い者勝ちで、あとから変えられない
+    match /handles/{h} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && h.matches('^[a-z0-9_]{3,15}$')
+        && request.resource.data.uid == me();
+      allow update, delete: if false;
+    }
+
+    match /follows/{fid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.follower == me()
+        && fid == me() + '_' + request.resource.data.target;
+      allow delete: if signedIn() && resource.data.follower == me();
+    }
+
+    match /events/{eid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.owner == me()
+        && request.resource.data.status == 'scheduled';
+      allow update: if signedIn()
+        && resource.data.owner == me()
+        && request.resource.data.owner == resource.data.owner;
+
+      match /members/{uid} {
+        allow read: if signedIn();
+        allow create: if signedIn() && me() == uid
+          && exists(/databases/$(database)/documents/follows/$(me() + '_' + ev(eid).owner))
+          && request.resource.data.points == 1000
+          && request.resource.data.kakera == 0
+          && request.resource.data.scans == 0;
+        allow update: if isOwner(eid);
+      }
+
+      match /scans/{sid} {
+        allow read: if isOwner(eid) || (signedIn() && resource.data.uid == me()) || ended(eid);
+        allow create: if isMember(eid)
+          && request.resource.data.uid == me()
+          && request.resource.data.result == null;
+        allow update: if isOwner(eid);
+      }
+
+      match /circles/{cid} {
+        allow read: if signedIn();
+        allow write: if isOwner(eid);
+      }
+
+      match /small/{sid} {
+        allow read: if isOwner(eid) || (signedIn() && resource.data.uid == me()) || ended(eid);
+        allow write: if isOwner(eid);
+      }
+
+      match /hints/{hid} {
+        allow read: if signedIn();
+        allow create: if isOwner(eid);
+        allow update, delete: if false;
+      }
+
+      // ターゲットの足あと（1件にまとめて追記）
+      match /trail/{tid} {
+        allow read: if isOwner(eid) || ended(eid);
+        allow create, update: if isOwner(eid);
+      }
+
+      // ハンターの足あと（1人1件にまとめて追記）
+      match /htrail/{uid} {
+        allow read: if ended(eid) || (signedIn() && uid == me());
+        allow create, update: if isMember(eid) && uid == me() && request.resource.data.uid == me();
+      }
+
+      match /scanlog/{sid} {
+        allow read: if isOwner(eid) || ended(eid);
+        allow write: if isOwner(eid);
+      }
+    }
+  }
+}
