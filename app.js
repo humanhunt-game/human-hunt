@@ -552,6 +552,19 @@ function startLocation(onPos, map) {
   );
   return () => navigator.geolocation.clearWatch(id);
 }
+// その場で測り直した位置（精度優先・最大 ms ミリ秒待つ）。取れなければ null
+function freshFix(ms = 6000) {
+  if (store.mode === 'demo' || !navigator.geolocation) return Promise.resolve(null);
+  return new Promise((res) => {
+    const timer = setTimeout(() => res(null), ms + 500);
+    navigator.geolocation.getCurrentPosition(
+      (g) => { clearTimeout(timer); res({ lat: g.coords.latitude, lng: g.coords.longitude, acc: Math.round(g.coords.accuracy), t: store.now() }); },
+      () => { clearTimeout(timer); res(null); },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: ms },
+    );
+  });
+}
+const better = (a, b) => (!a ? b : !b ? a : (b.acc ?? 999) <= (a.acc ?? 999) || b.t - a.t > 15000 ? b : a);
 async function keepAwake() {
   try { const l = await navigator.wakeLock.request('screen'); cleanup.push(() => l.release()); } catch (e) {}
 }
@@ -592,7 +605,7 @@ function rulesBox(e) {
     <li>開始すると、ターゲットがいる場所を含む<b>○</b>が地図に出ます（最初は ${e.rounds[0] ? clock(e.rounds[0].t) : '-'}、全${e.rounds.length}回）</li>
     <li>ターゲットは<b>ヒント</b>を好きなときに出します</li>
     <li>似た人の近くで<b>スキャン</b>（1回 ${RULES.scanCost}pt・参加時に ${RULES.startPoints}pt）</li>
-    <li>${e.captureR}m 以内にターゲットがいれば<b>確保</b>。外れると<b>かけら</b>が1つ。${RULES.kakeraNeed}つで次の○と一緒に<b>小さい○</b>が届く</li>
+    <li>${e.captureR}m 以内（GPSの誤差の分、最大${CAPTURE_MARGIN_MAX}mまで広げて判定）にターゲットがいれば<b>確保</b>。外れると<b>かけら</b>が1つ。${RULES.kakeraNeed}つで次の○と一緒に<b>小さい○</b>が届く</li>
     <li>${clock(e.end)} まで逃げ切ればターゲットの勝ち</li></ol></div>`;
 }
 
@@ -697,11 +710,14 @@ function viewHunter(id, getE, box) {
   $('#scan').onclick = async () => {
     if (!pos) return;
     lastScanAt = store.now();
-    draw();
     pending++;
     draw();
-    await store.add(`events/${id}/scans`, { uid: store.uid, name: me.name, lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: store.now(), result: null });
+    // スキャンの瞬間に位置を測り直す（歩いた直後の古い位置で判定しないように）
+    if (store.mode !== 'demo') { toast('位置を測っています…'); pos = better(pos, await freshFix(4000)); }
+    const sentAt = store.now();
+    await store.add(`events/${id}/scans`, { uid: store.uid, name: me.name, lat: pos.lat, lng: pos.lng, acc: pos.acc ?? null, t: sentAt, result: null });
     toast('スキャン中…');
+    setTimeout(() => { if (pending > 0 && store.now() - sentAt > 12000 * (store.speed || 1)) toast('ターゲットの端末から返事がありません。ターゲットの画面が閉じているかもしれません', 'bad'); }, 13000);
   };
   $('#loc').onclick = () => { if (pos) { follow = true; map.center(pos.lat, pos.lng, true); } };
   $('#toc').onclick = () => {
@@ -734,6 +750,7 @@ function viewTarget(id, getE, box) {
         <div class="row"><input id="ht" maxlength="40" placeholder="例：赤いキャップ"><button class="btn red" id="hb">出す</button></div>
         <p class="muted small">一度出したヒントは変えられません。</p><div id="hints" class="small"></div></div>
       <div id="rules"></div>
+      <div class="card"><h3>テスト用：直近のスキャン</h3><p class="muted small">ターゲットにだけ見えます。距離はGPSで測った値です。「判定の距離」は、確保の範囲にGPSの誤差の分を足したものです。</p><div id="slog" class="small"><p class="muted">まだありません</p></div><p class="small" id="gpsst"></p></div>
       <div class="card"><h3>あなたの設定</h3><div id="cfg" class="small"></div></div>
       <div class="card"><h3>懸賞を上げる</h3><p class="small">今の懸賞：<b id="cb"></b>。懸賞は上げることはできますが、下げることはできません。上げるとハンター全員に知らせます。</p>
         <div class="row"><input id="nb" type="number" min="0" step="1000" inputmode="numeric" placeholder="新しい金額（円）"><button class="btn red" id="ub">上げる</button></div>
@@ -770,6 +787,16 @@ function viewTarget(id, getE, box) {
     } catch (err) { console.warn(err); $('#be').textContent = '上げられませんでした。もう一度試してください'; }
     $('#ub').disabled = false;
   };
+  addSub(store.watchCol(`events/${id}/scanlog`, (v) => {
+    const rows = v.sort((x, y) => y.t - x.t).slice(0, 10);
+    $('#slog').innerHTML = rows.length ? `<table><tr><th>時刻</th><th>名前</th><th>距離</th><th>判定の距離</th><th>誤差 相手/自分</th><th>結果</th></tr>${rows.map((l) => `<tr><td>${clock(l.t)}</td><td>${esc(l.name)}</td><td>${l.dist}m</td><td>${l.limit ?? '-'}m</td><td>${l.accH ?? '-'}/${l.accT ?? '-'}m</td><td>${l.hit ? '確保' : '外れ'}</td></tr>`).join('')}</table>` : '<p class="muted">まだありません</p>';
+  }));
+  const gpsTimer = setInterval(() => {
+    const g = $('#gpsst'); if (!g) return;
+    if (store.mode === 'demo') { g.textContent = ''; return; }
+    g.innerHTML = !pos ? '<span class="warn-t">あなたの位置がまだ取れていません。位置情報を許可して、空が見える場所へ。取れるまでスキャンは判定されません。</span>' : `あなたの位置の誤差：約${pos.acc ?? '-'}m（${Math.round((store.now() - pos.t) / 1000)}秒前に測定）`;
+  }, 2000);
+  addSub(() => clearInterval(gpsTimer));
   const askCancel = () => {
     $('#cx').innerHTML = `<p class="small warn-t">本当に中止しますか？ 元には戻せません。</p><div class="row"><button class="btn red" id="cx2">中止する</button><button class="btn ghost" id="cx3">やめる</button></div>`;
     $('#cx2').onclick = async () => { $('#cx2').disabled = true; await store.update(`events/${id}`, { status: 'cancelled', cancelledAt: store.now() }); toast('中止しました'); };
@@ -779,7 +806,11 @@ function viewTarget(id, getE, box) {
   const map = createMap($('#map'));
   addSub(() => map.destroy());
   let pos = null, members = {}, circles = [], scans = [], fitted = false;
-  if (store.mode !== 'demo') { const ref = makeReferee(id, getE, () => pos); addSub(ref.stop); }
+  if (store.mode !== 'demo') {
+    // 判定の直前に、ターゲットの位置が古い・粗いときは測り直す
+    const fresh = async () => { if (!pos || store.now() - pos.t > 10000 || (pos.acc ?? 999) > 20) pos = better(pos, await freshFix(4000)); return pos; };
+    const ref = makeReferee(id, getE, () => pos, fresh); addSub(ref.stop);
+  }
   if (store.mode === 'demo' && store.now() < getE().start) {
     const b = document.createElement('button');
     b.className = 'btn red wide'; b.textContent = '今すぐ始める（デモ用）';
@@ -827,7 +858,10 @@ function viewTarget(id, getE, box) {
 
 // ---------- 審判（○を出す・スキャンを判定する） ----------
 // 本番テスト版ではターゲットの端末で動く。デモでは全イベント分をこの端末で動かす。
-function makeReferee(id, getE, getPos) {
+// 確保の判定：距離が「確保の範囲＋GPSの誤差の分（最大20m）」以内なら確保
+const CAPTURE_MARGIN_MAX = 20;
+function captureLimit(captureR, accH, accT) { return captureR + Math.min(CAPTURE_MARGIN_MAX, ((accH || 0) + (accT || 0)) / 2); }
+function makeReferee(id, getE, getPos, getFresh) {
   let members = {}, circles = [], scans = [], lastTrail = 0;
   const processed = new Set(), issuing = new Set(), subs = [];
   const tick = async () => {
@@ -863,15 +897,16 @@ function makeReferee(id, getE, getPos) {
     const m = members[s.uid];
     if (!m) return store.update(ref, { result: 'notmember', judgedAt: now });
     if (m.points < RULES.scanCost) return store.update(ref, { result: 'nopoints', judgedAt: now });
-    const pos = getPos();
+    const pos = (getFresh && (await getFresh())) || getPos();
     const d = dist(pos, s);
-    const hit = d <= e.captureR;
+    const limit = captureLimit(e.captureR, s.acc, pos.acc);
+    const hit = d <= limit;
     m.points -= RULES.scanCost; m.scans = (m.scans || 0) + 1; if (!hit) m.kakera = (m.kakera || 0) + 1;
     // 判定の結果（かけら・ポイント・記録・確保）を1回の書き込みでまとめて送る（ハンターへの反映が速くなる）
     const ops = [
       { op: 'update', path: `events/${id}/members/${s.uid}`, data: { points: m.points, scans: m.scans, kakera: m.kakera } },
       { op: 'update', path: ref, data: { result: hit ? 'hit' : 'miss', judgedAt: now } },
-      { op: 'set', path: `events/${id}/scanlog/${s.id}`, data: { uid: s.uid, name: s.name, lat: s.lat, lng: s.lng, dist: Math.round(d), accH: s.acc ?? null, accT: pos.acc ?? null, t: now, hit } },
+      { op: 'set', path: `events/${id}/scanlog/${s.id}`, data: { uid: s.uid, name: s.name, lat: s.lat, lng: s.lng, dist: Math.round(d), limit: Math.round(limit), accH: s.acc ?? null, accT: pos.acc ?? null, t: now, hit } },
     ];
     if (hit) ops.push({ op: 'update', path: `events/${id}`, data: { status: 'captured', winner: s.uid, winnerName: s.name, endedAt: now } });
     await store.batch(ops);
