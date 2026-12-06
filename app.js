@@ -83,10 +83,26 @@ async function boot() {
   try {
     const ua = navigator.userAgent || '';
     const u = new URL(location.href);
-    if (/\bLine\//i.test(ua) && !u.searchParams.has('openExternalBrowser')) {
-      u.searchParams.set('openExternalBrowser', '1');
-      location.replace(u.toString());
-      return;
+    if (/\bLine\//i.test(ua)) {
+      if (!u.searchParams.has('openExternalBrowser')) {
+        u.searchParams.set('openExternalBrowser', '1');
+        location.replace(u.toString());
+        return;
+      }
+      // 切り替わらずにLINEの中に残ったときは、開き直し方を案内する
+      if (!sessionStorage.getItem('hh_line_ok')) {
+        app.innerHTML = `<div class="pad center">
+          <p class="logo big">HUMAN <b>HUNT</b></p>
+          <h2>Safari（いつものブラウザ）で開いてください</h2>
+          <p class="small">LINEの中のブラウザでは、いつものアカウントに入れません。</p>
+          <ol class="small" style="text-align:left;line-height:1.9">
+            <li>画面の右上（または右下）の「<b>︙</b>」か「<b>共有</b>」のボタンをタップ</li>
+            <li>「<b>Safariで開く</b>」または「<b>ブラウザで開く</b>」をタップ</li>
+          </ol>
+          <div class="links small"><button class="link" id="lineok">このまま続ける（LINEの中で新しく始める）</button></div></div>`;
+        $('#lineok').onclick = () => { try { sessionStorage.setItem('hh_line_ok', '1'); } catch (e) {} location.reload(); };
+        return;
+      }
     }
   } catch (e) {}
   const demoForced = new URLSearchParams(location.search).get('demo') === '1';
