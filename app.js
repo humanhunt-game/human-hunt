@@ -78,6 +78,17 @@ let me = { name: '' };
 const app = $('#app');
 
 async function boot() {
+  // LINEなどのアプリ内ブラウザで開かれたら、いつものブラウザ（Safariなど）で開き直す。
+  // アプリ内ブラウザはログイン状態が別になり、作ったアカウントに入れないため
+  try {
+    const ua = navigator.userAgent || '';
+    const u = new URL(location.href);
+    if (/\bLine\//i.test(ua) && !u.searchParams.has('openExternalBrowser')) {
+      u.searchParams.set('openExternalBrowser', '1');
+      location.replace(u.toString());
+      return;
+    }
+  } catch (e) {}
   const demoForced = new URLSearchParams(location.search).get('demo') === '1';
   const hasFb = CONFIG.firebase && CONFIG.firebase.apiKey;
   if (!hasFb && !demoForced && !window.HH_NO_LEAFLET) return viewSetup();
@@ -243,7 +254,9 @@ function viewName() {
     <label class="f">ニックネーム<input id="nm" maxlength="20" placeholder="例：ハンター1号" autocomplete="off" value="${esc(me.name || '')}"></label>
     <label class="f">ユーザーID（あとから変えられません）<span class="idin"><span>@</span><input id="hd" maxlength="15" placeholder="hunter_01" autocomplete="off" autocapitalize="off" spellcheck="false"></span></label>
     <p class="muted small" id="hdmsg">半角の英小文字・数字・_ で3〜15文字。ほかの人はこのIDであなたを探してフォローできます。</p>
-    <button class="btn red wide" id="go">はじめる</button></div>`;
+    <button class="btn red wide" id="go">はじめる</button>
+    <div class="links small"><button class="link" id="relog">すでにアカウントがある方は、ログインし直す</button></div></div>`;
+  $('#relog').onclick = async () => { await logout(); viewAuth('login'); };
   const hd = $('#hd');
   hd.oninput = () => { hd.value = hd.value.toLowerCase().replace(/[^a-z0-9_]/g, ''); };
   $('#go').onclick = async () => {
@@ -254,7 +267,11 @@ function viewName() {
     $('#go').disabled = true;
     try {
       const taken = await store.get(`handles/${handle}`);
-      if (taken && taken.uid !== store.uid) { $('#go').disabled = false; return toast(`@${handle} はもう使われています`, 'bad'); }
+      if (taken && taken.uid !== store.uid) {
+        $('#go').disabled = false;
+        $('#hdmsg').innerHTML = `<span class="warn-t">@${esc(handle)} はもう使われています。</span>自分のIDなら、新しく作らずに下の「ログインし直す」から、そのアカウントのメールアドレスでログインしてください。`;
+        return;
+      }
       if (!taken) await store.set(`handles/${handle}`, { uid: store.uid, t: store.now() });
       me = { name, handle, createdAt: me.createdAt || store.now() };
       await store.set(`users/${store.uid}`, me);
